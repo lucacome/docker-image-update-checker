@@ -57,17 +57,6 @@ interface DockerConfig {
   credHelpers?: Record<string, string>
 }
 
-/**
- * Resolves Docker credentials for the given registry from the local Docker config file.
- *
- * Resolution order:
- *   1. Direct `username` + `password` fields in `auths[registry]`
- *   2. Base64-encoded `auth` field in `auths[registry]`
- *   3. Per-registry credential helper from `credHelpers[registry]`
- *   4. Global credential store from `credsStore`
- *
- * Returns undefined if no credentials are found by any method.
- */
 /** Reads the Docker config file (`$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`). */
 function readDockerConfig(): DockerConfig | undefined {
   const dir = process.env['DOCKER_CONFIG'] || join(homedir(), '.docker')
@@ -78,23 +67,16 @@ function readDockerConfig(): DockerConfig | undefined {
   return JSON.parse(readFileSync(file, {encoding: 'utf-8'})) as DockerConfig
 }
 
-export function getRegistryAuth(registry: string): DockerAuth | undefined {
-  let config: DockerConfig | undefined
-  try {
-    config = readDockerConfig()
-  } catch (e) {
-    // A malformed config file must not fail anonymous pulls.
-    core.warning(`Failed to read Docker config: ${e instanceof Error ? e.message : String(e)} — falling back to anonymous`)
-    return undefined
-  }
-  if (!config) {
-    core.warning('No Docker config found')
-  }
-
-  const registryAuth = config?.auths?.[registry]
-
-  // The config is only cast, not schema-validated — check field types before use
-  // so malformed values (e.g. a numeric `auth`) fall through instead of throwing.
+/**
+ * Resolves credentials from a single `auths[registry]` entry: direct
+ * username/password fields, then the base64-encoded `auth` field.
+ * Field types are checked because the config is only cast, not schema-validated —
+ * malformed values (e.g. a numeric `auth`) fall through instead of throwing.
+ */
+function authFromConfigEntry(
+  registryAuth: {username?: string; password?: string; auth?: string} | undefined,
+  registry: string,
+): DockerAuth | undefined {
   const username = typeof registryAuth?.username === 'string' ? registryAuth.username : undefined
   const password = typeof registryAuth?.password === 'string' ? registryAuth.password : undefined
   if (username && password) {
@@ -112,10 +94,11 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
     return {username: user, password: pass}
   }
 
-  if (!registryAuth) {
-    core.debug(`No auth entry found for ${registry} in Docker config`)
-  }
+  return undefined
+}
 
+/** Resolves credentials via the per-registry helper, then the global credential store. */
+function authFromHelpers(config: DockerConfig | undefined, registry: string): DockerAuth | undefined {
   // Per-registry credential helper (e.g. set by `gcloud auth configure-docker`)
   const credHelper = config?.credHelpers?.[registry]
   if (typeof credHelper === 'string' && credHelper) {
@@ -127,6 +110,47 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
   if (typeof config?.credsStore === 'string' && config.credsStore) {
     const result = runCredentialHelper(config.credsStore, registry)
     if (result) return result
+  }
+
+  return undefined
+}
+
+/**
+ * Resolves Docker credentials for the given registry from the local Docker config file.
+ *
+ * Resolution order:
+ *   1. Direct `username` + `password` fields in `auths[registry]`
+ *   2. Base64-encoded `auth` field in `auths[registry]`
+ *   3. Per-registry credential helper from `credHelpers[registry]`
+ *   4. Global credential store from `credsStore`
+ *
+ * Returns undefined if no credentials are found by any method.
+ */
+export function getRegistryAuth(registry: string): DockerAuth | undefined {
+  let config: DockerConfig | undefined
+  try {
+    config = readDockerConfig()
+  } catch (e) {
+    // A malformed config file must not fail anonymous pulls.
+    core.warning(`Failed to read Docker config: ${e instanceof Error ? e.message : String(e)} — falling back to anonymous`)
+    return undefined
+  }
+  if (!config) {
+    core.warning('No Docker config found')
+  }
+
+  const registryAuth = config?.auths?.[registry]
+  const entryAuth = authFromConfigEntry(registryAuth, registry)
+  if (entryAuth) {
+    return entryAuth
+  }
+  if (!registryAuth) {
+    core.debug(`No auth entry found for ${registry} in Docker config`)
+  }
+
+  const helperAuth = authFromHelpers(config, registry)
+  if (helperAuth) {
+    return helperAuth
   }
 
   core.debug(`No credentials resolved for ${registry} — tried all available methods`)

@@ -34536,6 +34536,19 @@ function encodeSegment(segment) {
 function encodeRepository(repository) {
     return repository.split('/').map(encodeSegment).join('/');
 }
+/** Determines list-vs-single kind from the content-type, falling back to the body shape. */
+function manifestKind(contentType, data) {
+    const ct = contentType?.toLowerCase();
+    if (ct?.startsWith('application/vnd.docker.distribution.manifest.list.v2+json') ||
+        ct?.startsWith('application/vnd.oci.image.index.v1+json')) {
+        return 'list';
+    }
+    if (ct?.startsWith('application/vnd.docker.distribution.manifest.v2+json') ||
+        ct?.startsWith('application/vnd.oci.image.manifest.v1+json')) {
+        return 'single';
+    }
+    return bodyKind(data);
+}
 /** Guesses list-vs-single manifest kind from the body shape, for registries with a missing/odd content-type. */
 function bodyKind(data) {
     if (typeof data !== 'object' || data === null)
@@ -34647,92 +34660,88 @@ class ContainerRegistry {
         debug(`Fetching manifest for image: ${image.repository}:${image.tag}`);
         const fetchResult = await this.fetch(url, headers, true);
         const contentType = fetchResult.headers['content-type'];
-        const dockerContentDigest = fetchResult.headers['docker-content-digest'];
         debug(`Content type: ${contentType}`);
-        debug(`Docker content digest: ${dockerContentDigest}`);
-        const ct = contentType?.toLowerCase();
-        const kind = ct?.startsWith('application/vnd.docker.distribution.manifest.list.v2+json') ||
-            ct?.startsWith('application/vnd.oci.image.index.v1+json')
-            ? 'list'
-            : ct?.startsWith('application/vnd.docker.distribution.manifest.v2+json') ||
-                ct?.startsWith('application/vnd.oci.image.manifest.v1+json')
-                ? 'single'
-                : bodyKind(fetchResult.data);
+        debug(`Docker content digest: ${fetchResult.headers['docker-content-digest']}`);
+        const kind = manifestKind(contentType, fetchResult.data);
         if (kind === 'list') {
-            debug(`Processing manifest list for image: ${image.repository}:${image.tag}`);
-            const manifestList = parseOrThrow(ManifestListSchema, fetchResult.data, url);
-            // Skip entries with no platform (e.g. nested index entries) or unknown platform (e.g. BuildKit attestations)
-            const usable = [];
-            for (const manifest of manifestList.manifests) {
-                debug(`Processing manifest: ${JSON.stringify(manifest, null, 2)}`);
-                const platform = manifest.platform;
-                if (!platform || platform.architecture === 'unknown') {
-                    continue;
-                }
-                usable.push({
-                    digest: manifest.digest,
-                    architecture: platform.architecture,
-                    os: platform.os,
-                    variant: platform.variant,
-                    version: platform['os.version'],
-                });
+            return this.imageInfoFromManifestList(fetchResult.data, url, image, token);
+        }
+        if (kind === 'single') {
+            return this.imageInfoFromSingleManifest(fetchResult.data, url, image, token, fetchResult.headers['docker-content-digest']);
+        }
+        throw new Error(`Unsupported content type: ${contentType}`);
+    }
+    async imageInfoFromManifestList(data, url, image, token) {
+        debug(`Processing manifest list for image: ${image.repository}:${image.tag}`);
+        const manifestList = parseOrThrow(ManifestListSchema, data, url);
+        // Skip entries with no platform (e.g. nested index entries) or unknown platform (e.g. BuildKit attestations)
+        const usable = [];
+        for (const manifest of manifestList.manifests) {
+            debug(`Processing manifest: ${JSON.stringify(manifest, null, 2)}`);
+            const platform = manifest.platform;
+            if (!platform || platform.architecture === 'unknown') {
+                continue;
             }
-            if (usable.length === 0) {
-                throw new Error(`No usable platforms in manifest list for ${image.repository}:${image.tag} from ${url}`);
-            }
-            const fetchEntry = async (entry) => ({
-                architecture: entry.architecture,
-                digest: entry.digest,
-                os: entry.os,
-                variant: entry.variant ? entry.variant : entry.architecture === 'arm64' ? 'v8' : undefined,
-                version: entry.version,
-                layers: await this.getLayers(entry.digest, image.repository, token),
+            usable.push({
+                digest: manifest.digest,
+                architecture: platform.architecture,
+                os: platform.os,
+                variant: platform.variant,
+                version: platform['os.version'],
             });
-            // Fetch in small parallel batches: faster than sequential, gentler on rate limits.
-            const entries = [];
-            for (let i = 0; i < usable.length; i += 4) {
-                entries.push(...(await Promise.all(usable.slice(i, i + 4).map(fetchEntry))));
-            }
-            const imagesInfo = new Map();
-            for (const imageInfo of entries) {
-                debug(`Generated imageInfo: ${JSON.stringify(imageInfo, null, 2)}`);
-                imagesInfo.set(generateKey(imageInfo), imageInfo);
-            }
-            debug(`Found ${imagesInfo.size} images in manifest list for ${image.repository}:${image.tag}`);
-            debug(`Images: ${JSON.stringify(Array.from(imagesInfo.values()), null, 2)}`);
-            return imagesInfo;
         }
-        else if (kind === 'single') {
-            debug(`Processing single manifest for image: ${image.repository}:${image.tag}`);
-            if (!dockerContentDigest) {
-                throw new Error(`Missing docker-content-digest header for ${image.repository}:${image.tag}`);
-            }
-            const singleManifest = parseOrThrow(SingleManifestSchema, fetchResult.data, url);
-            const blobUrl = `https://${this.baseUrl}${encodeRepository(image.repository)}/blobs/${encodeSegment(singleManifest.config.digest)}`;
-            const blobHeaders = {
-                Accept: 'application/vnd.docker.container.image.v1+json,application/vnd.oci.image.config.v1+json',
-                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            };
-            const blobFetchResult = await this.fetch(blobUrl, blobHeaders);
-            const blobConfig = parseOrThrow(BlobConfigSchema, blobFetchResult.data, blobUrl);
-            const { architecture, os, variant } = blobConfig;
-            const version = blobConfig['os.version'];
-            debug(`Manifest for ${image.repository}:${image.tag}: ${JSON.stringify({ architecture, os, variant }, null, 2)}`);
-            const imageInfo = {
-                architecture,
-                digest: dockerContentDigest,
-                os,
-                variant: variant ? variant : architecture === 'arm64' ? 'v8' : undefined,
-                version,
-                // Layers are already in the manifest fetched above — no second fetch needed.
-                layers: (singleManifest.layers ?? []).map((layer) => layer.digest),
-            };
-            debug(`Found image for ${image.repository}:${image.tag}: ${JSON.stringify(imageInfo)}`);
-            return new Map([[generateKey(imageInfo), imageInfo]]);
+        if (usable.length === 0) {
+            throw new Error(`No usable platforms in manifest list for ${image.repository}:${image.tag} from ${url}`);
         }
-        else {
-            throw new Error(`Unsupported content type: ${contentType}`);
+        const fetchEntry = async (entry) => ({
+            architecture: entry.architecture,
+            digest: entry.digest,
+            os: entry.os,
+            variant: entry.variant ? entry.variant : entry.architecture === 'arm64' ? 'v8' : undefined,
+            version: entry.version,
+            layers: await this.getLayers(entry.digest, image.repository, token),
+        });
+        // Fetch in small parallel batches: faster than sequential, gentler on rate limits.
+        const entries = [];
+        for (let i = 0; i < usable.length; i += 4) {
+            entries.push(...(await Promise.all(usable.slice(i, i + 4).map(fetchEntry))));
         }
+        const imagesInfo = new Map();
+        for (const imageInfo of entries) {
+            debug(`Generated imageInfo: ${JSON.stringify(imageInfo, null, 2)}`);
+            imagesInfo.set(generateKey(imageInfo), imageInfo);
+        }
+        debug(`Found ${imagesInfo.size} images in manifest list for ${image.repository}:${image.tag}`);
+        debug(`Images: ${JSON.stringify(Array.from(imagesInfo.values()), null, 2)}`);
+        return imagesInfo;
+    }
+    async imageInfoFromSingleManifest(data, url, image, token, dockerContentDigest) {
+        debug(`Processing single manifest for image: ${image.repository}:${image.tag}`);
+        if (!dockerContentDigest) {
+            throw new Error(`Missing docker-content-digest header for ${image.repository}:${image.tag}`);
+        }
+        const singleManifest = parseOrThrow(SingleManifestSchema, data, url);
+        const blobUrl = `https://${this.baseUrl}${encodeRepository(image.repository)}/blobs/${encodeSegment(singleManifest.config.digest)}`;
+        const blobHeaders = {
+            Accept: 'application/vnd.docker.container.image.v1+json,application/vnd.oci.image.config.v1+json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        };
+        const blobFetchResult = await this.fetch(blobUrl, blobHeaders);
+        const blobConfig = parseOrThrow(BlobConfigSchema, blobFetchResult.data, blobUrl);
+        const { architecture, os, variant } = blobConfig;
+        const version = blobConfig['os.version'];
+        debug(`Manifest for ${image.repository}:${image.tag}: ${JSON.stringify({ architecture, os, variant }, null, 2)}`);
+        const imageInfo = {
+            architecture,
+            digest: dockerContentDigest,
+            os,
+            variant: variant ? variant : architecture === 'arm64' ? 'v8' : undefined,
+            version,
+            // Layers are already in the manifest fetched above — no second fetch needed.
+            layers: (singleManifest.layers ?? []).map((layer) => layer.digest),
+        };
+        debug(`Found image for ${image.repository}:${image.tag}: ${JSON.stringify(imageInfo)}`);
+        return new Map([[generateKey(imageInfo), imageInfo]]);
     }
 }
 
@@ -34775,17 +34784,6 @@ function runCredentialHelper(helperName, registry) {
         throw new Error(`Failed to parse credential helper output: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
     }
 }
-/**
- * Resolves Docker credentials for the given registry from the local Docker config file.
- *
- * Resolution order:
- *   1. Direct `username` + `password` fields in `auths[registry]`
- *   2. Base64-encoded `auth` field in `auths[registry]`
- *   3. Per-registry credential helper from `credHelpers[registry]`
- *   4. Global credential store from `credsStore`
- *
- * Returns undefined if no credentials are found by any method.
- */
 /** Reads the Docker config file (`$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`). */
 function readDockerConfig() {
     const dir = process.env['DOCKER_CONFIG'] || join(homedir(), '.docker');
@@ -34795,22 +34793,13 @@ function readDockerConfig() {
     }
     return JSON.parse(readFileSync(file, { encoding: 'utf-8' }));
 }
-function getRegistryAuth(registry) {
-    let config;
-    try {
-        config = readDockerConfig();
-    }
-    catch (e) {
-        // A malformed config file must not fail anonymous pulls.
-        warning(`Failed to read Docker config: ${e instanceof Error ? e.message : String(e)} — falling back to anonymous`);
-        return undefined;
-    }
-    if (!config) {
-        warning('No Docker config found');
-    }
-    const registryAuth = config?.auths?.[registry];
-    // The config is only cast, not schema-validated — check field types before use
-    // so malformed values (e.g. a numeric `auth`) fall through instead of throwing.
+/**
+ * Resolves credentials from a single `auths[registry]` entry: direct
+ * username/password fields, then the base64-encoded `auth` field.
+ * Field types are checked because the config is only cast, not schema-validated —
+ * malformed values (e.g. a numeric `auth`) fall through instead of throwing.
+ */
+function authFromConfigEntry(registryAuth, registry) {
     const username = typeof registryAuth?.username === 'string' ? registryAuth.username : undefined;
     const password = typeof registryAuth?.password === 'string' ? registryAuth.password : undefined;
     if (username && password) {
@@ -34826,9 +34815,10 @@ function getRegistryAuth(registry) {
         debug(`Using base64-encoded auth field credentials for ${registry}`);
         return { username: user, password: pass };
     }
-    if (!registryAuth) {
-        debug(`No auth entry found for ${registry} in Docker config`);
-    }
+    return undefined;
+}
+/** Resolves credentials via the per-registry helper, then the global credential store. */
+function authFromHelpers(config, registry) {
     // Per-registry credential helper (e.g. set by `gcloud auth configure-docker`)
     const credHelper = config?.credHelpers?.[registry];
     if (typeof credHelper === 'string' && credHelper) {
@@ -34841,6 +34831,44 @@ function getRegistryAuth(registry) {
         const result = runCredentialHelper(config.credsStore, registry);
         if (result)
             return result;
+    }
+    return undefined;
+}
+/**
+ * Resolves Docker credentials for the given registry from the local Docker config file.
+ *
+ * Resolution order:
+ *   1. Direct `username` + `password` fields in `auths[registry]`
+ *   2. Base64-encoded `auth` field in `auths[registry]`
+ *   3. Per-registry credential helper from `credHelpers[registry]`
+ *   4. Global credential store from `credsStore`
+ *
+ * Returns undefined if no credentials are found by any method.
+ */
+function getRegistryAuth(registry) {
+    let config;
+    try {
+        config = readDockerConfig();
+    }
+    catch (e) {
+        // A malformed config file must not fail anonymous pulls.
+        warning(`Failed to read Docker config: ${e instanceof Error ? e.message : String(e)} — falling back to anonymous`);
+        return undefined;
+    }
+    if (!config) {
+        warning('No Docker config found');
+    }
+    const registryAuth = config?.auths?.[registry];
+    const entryAuth = authFromConfigEntry(registryAuth, registry);
+    if (entryAuth) {
+        return entryAuth;
+    }
+    if (!registryAuth) {
+        debug(`No auth entry found for ${registry} in Docker config`);
+    }
+    const helperAuth = authFromHelpers(config, registry);
+    if (helperAuth) {
+        return helperAuth;
     }
     debug(`No credentials resolved for ${registry} — tried all available methods`);
     return undefined;
@@ -35110,7 +35138,8 @@ function findDiffImages(set1, set2) {
         if (!obj2) {
             // The platform exists in the base image but not in the target — that is a diff.
             // Surface the base platform with no digest/layers so callers can report it
-            // without pretending the target has the base manifest.
+            // without pretending the target has the base manifest. The empty digest is
+            // the marker getDiffs uses to recognise (and, under `all`, drop) these entries.
             diffImages.push({ ...obj1, digest: '', layers: [] });
             continue;
         }
@@ -35139,48 +35168,40 @@ function findDiffImages(set1, set2) {
  * Official Docker Hub images (e.g. `nginx`) are expanded to `library/nginx`.
  * Defaults to registry `docker.io` and tag `latest` when not specified.
  */
-function parseImageInput(imageString) {
-    const trimmed = imageString.trim();
-    if (!trimmed) {
-        throw new Error('Image reference must not be empty');
-    }
-    let reference;
-    let tag;
+/** Splits a trimmed reference into its name part and tag/digest reference. */
+function splitReferenceAndTag(trimmed, original) {
     const atIndex = trimmed.indexOf('@');
     if (atIndex !== -1) {
         // Digest reference, e.g. `user/app@sha256:abc...` or `nginx:1.0@sha256:abc...`.
         // The digest is used as the manifest reference, exactly like a tag.
-        reference = trimmed.slice(0, atIndex);
-        tag = trimmed.slice(atIndex + 1);
+        let reference = trimmed.slice(0, atIndex);
+        const tag = trimmed.slice(atIndex + 1);
         if (!reference || !tag) {
-            throw new Error(`Invalid image reference: ${imageString}`);
+            throw new Error(`Invalid image reference: ${original}`);
         }
         const lastSlash = reference.lastIndexOf('/');
         const tagColon = reference.indexOf(':', lastSlash + 1);
         if (tagColon !== -1) {
             reference = reference.slice(0, tagColon);
         }
+        return { reference, tag };
     }
-    else {
-        // Find the tag colon: the first ':' that appears after the last '/'
-        // This correctly handles host:port registries like localhost:5000/repo/image:tag
-        const lastSlash = trimmed.lastIndexOf('/');
-        const tagColon = trimmed.indexOf(':', lastSlash + 1);
-        if (tagColon !== -1) {
-            reference = trimmed.slice(0, tagColon);
-            tag = trimmed.slice(tagColon + 1);
-        }
-        else {
-            reference = trimmed;
-            tag = 'latest';
-        }
-        if (!reference || !tag) {
-            throw new Error(`Invalid image reference: ${imageString}`);
-        }
+    // Find the tag colon: the first ':' that appears after the last '/'
+    // This correctly handles host:port registries like localhost:5000/repo/image:tag
+    const lastSlash = trimmed.lastIndexOf('/');
+    const tagColon = trimmed.indexOf(':', lastSlash + 1);
+    const reference = tagColon !== -1 ? trimmed.slice(0, tagColon) : trimmed;
+    const tag = tagColon !== -1 ? trimmed.slice(tagColon + 1) : 'latest';
+    if (!reference || !tag) {
+        throw new Error(`Invalid image reference: ${original}`);
     }
+    return { reference, tag };
+}
+/** Resolves the registry host and image path from a reference name part. */
+function resolveRegistryAndImage(reference, original) {
     const parts = reference.split('/');
     if (parts.some((part) => part === '')) {
-        throw new Error(`Invalid image reference: ${imageString}`);
+        throw new Error(`Invalid image reference: ${original}`);
     }
     const firstPart = parts[0] ?? '';
     const isExplicitRegistry = firstPart.includes('.') || firstPart.includes(':') || firstPart === 'localhost';
@@ -35191,13 +35212,18 @@ function parseImageInput(imageString) {
     const isOfficialImage = registry === 'docker.io' && parts.length === 1;
     const image = isOfficialImage ? `library/${parts.join('/')}` : parts.join('/');
     if (!image) {
-        throw new Error(`Invalid image reference: ${imageString}`);
+        throw new Error(`Invalid image reference: ${original}`);
     }
-    return {
-        registry,
-        image,
-        tag,
-    };
+    return { registry, image };
+}
+function parseImageInput(imageString) {
+    const trimmed = imageString.trim();
+    if (!trimmed) {
+        throw new Error('Image reference must not be empty');
+    }
+    const { reference, tag } = splitReferenceAndTag(trimmed, imageString);
+    const { registry, image } = resolveRegistryAndImage(reference, imageString);
+    return { registry, image, tag };
 }
 /**
  * Filters the diff results from {@link findDiffImages} to only the requested platforms.
@@ -35220,7 +35246,12 @@ function getDiffs(platforms, image1, image2) {
     const diffImages = findDiffImages(image1, image2);
     const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean);
     if (wanted.length === 0 || wanted.includes('all')) {
-        return diffImages;
+        // Under `all`, base platforms the target never had are not diffs: targets are
+        // routinely built for a subset of the base's platforms (single-arch, or
+        // amd64+arm64 only), and counting the rest would report needs-updating
+        // forever. Missing platforms only count when explicitly requested below.
+        // Synthesised entries from findDiffImages carry an empty digest — see there.
+        return diffImages.filter((diff) => diff.digest !== '');
     }
     const wantedPlatforms = wanted.map(parsePlatform);
     return diffImages.filter((diffImage) => {

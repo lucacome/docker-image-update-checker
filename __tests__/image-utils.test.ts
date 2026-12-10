@@ -403,6 +403,38 @@ describe('getDiffs', () => {
     expect(getDiffs([], image1, image2)).toHaveLength(2)
   })
 
+  it('should ignore base platforms a single-platform target never had under "all"', () => {
+    const single: ImageMap = new Map([
+      ['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['layer1', 'layer20', 'layer30', 'extra']}],
+    ])
+    expect(getDiffs(['all'], image1, single)).toEqual([])
+
+    const outdated: ImageMap = new Map([['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['old']}]])
+    const diffs = getDiffs(['all'], image1, outdated)
+    expect(diffs).toHaveLength(1)
+    expect(diffs[0]?.architecture).toBe('amd64')
+  })
+
+  it('should report a missing platform when it is explicitly requested', () => {
+    const single: ImageMap = new Map([
+      ['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['layer1', 'layer20', 'layer30']}],
+    ])
+    const diffs = getDiffs(['linux/arm64'], image1, single)
+    expect(diffs).toHaveLength(1)
+    expect(diffs[0]?.architecture).toBe('arm64')
+  })
+
+  it('should ignore missing platforms under "all" for a partial multi-platform target', () => {
+    const multi: ImageMap = new Map([
+      ['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['layer1', 'layer20', 'layer30']}],
+      ['linux|386||', {os: 'linux', architecture: '386', digest: 'd3', layers: ['layer1']}],
+    ])
+    // arm64 is missing from the target, but under "all" partial builds are by design.
+    expect(getDiffs(['all'], image1, multi)).toEqual([])
+    // Explicitly requesting it still reports the missing platform.
+    expect(getDiffs(['linux/arm64'], image1, multi)).toHaveLength(1)
+  })
+
   it('should not match linux/arm against a linux/arm/v7 diff', () => {
     const base: ImageMap = new Map([['linux|arm|v7|', {os: 'linux', architecture: 'arm', variant: 'v7', digest: 'd1', layers: ['l1']}]])
     const img: ImageMap = new Map([['linux|arm|v7|', {os: 'linux', architecture: 'arm', variant: 'v7', digest: 'd2', layers: ['old']}]])

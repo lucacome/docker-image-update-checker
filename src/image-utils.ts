@@ -33,7 +33,8 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
     if (!obj2) {
       // The platform exists in the base image but not in the target — that is a diff.
       // Surface the base platform with no digest/layers so callers can report it
-      // without pretending the target has the base manifest.
+      // without pretending the target has the base manifest. The empty digest is
+      // the marker getDiffs uses to recognise (and, under `all`, drop) these entries.
       diffImages.push({...obj1, digest: '', layers: []})
       continue
     }
@@ -65,48 +66,42 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
  * Official Docker Hub images (e.g. `nginx`) are expanded to `library/nginx`.
  * Defaults to registry `docker.io` and tag `latest` when not specified.
  */
-export function parseImageInput(imageString: string): ImageInput {
-  const trimmed = imageString.trim()
-  if (!trimmed) {
-    throw new Error('Image reference must not be empty')
-  }
-
-  let reference: string
-  let tag: string
+/** Splits a trimmed reference into its name part and tag/digest reference. */
+function splitReferenceAndTag(trimmed: string, original: string): {reference: string; tag: string} {
   const atIndex = trimmed.indexOf('@')
   if (atIndex !== -1) {
     // Digest reference, e.g. `user/app@sha256:abc...` or `nginx:1.0@sha256:abc...`.
     // The digest is used as the manifest reference, exactly like a tag.
-    reference = trimmed.slice(0, atIndex)
-    tag = trimmed.slice(atIndex + 1)
+    let reference = trimmed.slice(0, atIndex)
+    const tag = trimmed.slice(atIndex + 1)
     if (!reference || !tag) {
-      throw new Error(`Invalid image reference: ${imageString}`)
+      throw new Error(`Invalid image reference: ${original}`)
     }
     const lastSlash = reference.lastIndexOf('/')
     const tagColon = reference.indexOf(':', lastSlash + 1)
     if (tagColon !== -1) {
       reference = reference.slice(0, tagColon)
     }
-  } else {
-    // Find the tag colon: the first ':' that appears after the last '/'
-    // This correctly handles host:port registries like localhost:5000/repo/image:tag
-    const lastSlash = trimmed.lastIndexOf('/')
-    const tagColon = trimmed.indexOf(':', lastSlash + 1)
-    if (tagColon !== -1) {
-      reference = trimmed.slice(0, tagColon)
-      tag = trimmed.slice(tagColon + 1)
-    } else {
-      reference = trimmed
-      tag = 'latest'
-    }
-    if (!reference || !tag) {
-      throw new Error(`Invalid image reference: ${imageString}`)
-    }
+    return {reference, tag}
   }
 
+  // Find the tag colon: the first ':' that appears after the last '/'
+  // This correctly handles host:port registries like localhost:5000/repo/image:tag
+  const lastSlash = trimmed.lastIndexOf('/')
+  const tagColon = trimmed.indexOf(':', lastSlash + 1)
+  const reference = tagColon !== -1 ? trimmed.slice(0, tagColon) : trimmed
+  const tag = tagColon !== -1 ? trimmed.slice(tagColon + 1) : 'latest'
+  if (!reference || !tag) {
+    throw new Error(`Invalid image reference: ${original}`)
+  }
+  return {reference, tag}
+}
+
+/** Resolves the registry host and image path from a reference name part. */
+function resolveRegistryAndImage(reference: string, original: string): {registry: string; image: string} {
   const parts = reference.split('/')
   if (parts.some((part) => part === '')) {
-    throw new Error(`Invalid image reference: ${imageString}`)
+    throw new Error(`Invalid image reference: ${original}`)
   }
   const firstPart = parts[0] ?? ''
   const isExplicitRegistry = firstPart.includes('.') || firstPart.includes(':') || firstPart === 'localhost'
@@ -118,14 +113,20 @@ export function parseImageInput(imageString: string): ImageInput {
   const isOfficialImage = registry === 'docker.io' && parts.length === 1
   const image = isOfficialImage ? `library/${parts.join('/')}` : parts.join('/')
   if (!image) {
-    throw new Error(`Invalid image reference: ${imageString}`)
+    throw new Error(`Invalid image reference: ${original}`)
+  }
+  return {registry, image}
+}
+
+export function parseImageInput(imageString: string): ImageInput {
+  const trimmed = imageString.trim()
+  if (!trimmed) {
+    throw new Error('Image reference must not be empty')
   }
 
-  return {
-    registry,
-    image,
-    tag,
-  }
+  const {reference, tag} = splitReferenceAndTag(trimmed, imageString)
+  const {registry, image} = resolveRegistryAndImage(reference, imageString)
+  return {registry, image, tag}
 }
 
 /**
@@ -151,7 +152,12 @@ export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap
 
   const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean)
   if (wanted.length === 0 || wanted.includes('all')) {
-    return diffImages
+    // Under `all`, base platforms the target never had are not diffs: targets are
+    // routinely built for a subset of the base's platforms (single-arch, or
+    // amd64+arm64 only), and counting the rest would report needs-updating
+    // forever. Missing platforms only count when explicitly requested below.
+    // Synthesised entries from findDiffImages carry an empty digest — see there.
+    return diffImages.filter((diff) => diff.digest !== '')
   }
 
   const wantedPlatforms = wanted.map(parsePlatform)
