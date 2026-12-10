@@ -371,4 +371,57 @@ describe('run', () => {
     expect(core.setOutput).toHaveBeenCalledWith('needs-updating', true)
     expect(core.setFailed).not.toHaveBeenCalled()
   })
+
+  it('should emit windows diffs as os/arch/version/variant regardless of OS casing', async () => {
+    jest.mocked(core.getInput).mockImplementation((name) => {
+      if (name === 'base-image') return 'winbase:1'
+      if (name === 'image') return 'winapp:1'
+      if (name === 'platforms') return 'windows/arm64/10.0.20348'
+      return ''
+    })
+    const windowsList = {
+      schemaVersion: 2,
+      manifests: [{digest: 'sha256:windigest', platform: {architecture: 'arm64', os: 'Windows', 'os.version': '10.0.20348'}}],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(windowsList, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, layers: [{digest: 'sha256:baselayer1'}]}))
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(windowsList, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, layers: [{digest: 'sha256:oldlayer'}]}))
+
+    await run()
+
+    expect(core.setOutput).toHaveBeenCalledWith('diff-images', 'Windows/arm64/10.0.20348/v8')
+    expect(core.setOutput).toHaveBeenCalledWith('needs-updating', true)
+    expect(core.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('should omit the default v8 variant for versionless windows/arm64 diffs', async () => {
+    jest.mocked(core.getInput).mockImplementation((name) => {
+      if (name === 'base-image') return 'winbase:1'
+      if (name === 'image') return 'winapp:1'
+      if (name === 'platforms') return 'windows/arm64'
+      return ''
+    })
+    const windowsList = {
+      schemaVersion: 2,
+      manifests: [{digest: 'sha256:windigest', platform: {architecture: 'arm64', os: 'windows'}}],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(windowsList, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, layers: [{digest: 'sha256:baselayer1'}]}))
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(windowsList, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, layers: [{digest: 'sha256:oldlayer'}]}))
+
+    await run()
+
+    expect(core.setOutput).toHaveBeenCalledWith('diff-images', 'windows/arm64')
+    expect(core.setFailed).not.toHaveBeenCalled()
+  })
 })

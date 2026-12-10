@@ -284,7 +284,7 @@ export abstract class ContainerRegistry {
       architecture: entry.architecture,
       digest: entry.digest,
       os: entry.os,
-      variant: entry.variant ? entry.variant : entry.architecture === 'arm64' ? 'v8' : undefined,
+      variant: entry.variant ? entry.variant : entry.architecture.toLowerCase() === 'arm64' ? 'v8' : undefined,
       version: entry.version,
       layers: await this.getLayers(entry.digest, image.repository, token),
     })
@@ -332,7 +332,7 @@ export abstract class ContainerRegistry {
       architecture,
       digest: dockerContentDigest,
       os,
-      variant: variant ? variant : architecture === 'arm64' ? 'v8' : undefined,
+      variant: variant ? variant : architecture.toLowerCase() === 'arm64' ? 'v8' : undefined,
       version,
       // Layers are already in the manifest fetched above — no second fetch needed.
       layers: (singleManifest.layers ?? []).map((layer) => layer.digest),

@@ -61,11 +61,6 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
   return diffImages
 }
 
-/**
- * Parses a Docker image reference string into its registry, image path, and tag components.
- * Official Docker Hub images (e.g. `nginx`) are expanded to `library/nginx`.
- * Defaults to registry `docker.io` and tag `latest` when not specified.
- */
 /** Splits a trimmed reference into its name part and tag/digest reference. */
 function splitReferenceAndTag(trimmed: string, original: string): {reference: string; tag: string} {
   const atIndex = trimmed.indexOf('@')
@@ -118,6 +113,11 @@ function resolveRegistryAndImage(reference: string, original: string): {registry
   return {registry, image}
 }
 
+/**
+ * Parses a Docker image reference string into its registry, image path, and tag components.
+ * Official Docker Hub images (e.g. `nginx`) are expanded to `library/nginx`.
+ * Defaults to registry `docker.io` and tag `latest` when not specified.
+ */
 export function parseImageInput(imageString: string): ImageInput {
   const trimmed = imageString.trim()
   if (!trimmed) {
@@ -129,24 +129,27 @@ export function parseImageInput(imageString: string): ImageInput {
   return {registry, image, tag}
 }
 
-/**
- * Filters the diff results from {@link findDiffImages} to only the requested platforms.
- * Pass `['all']` to return every differing platform without filtering.
- * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
- */
 function parsePlatform(platform: string): {os: string; architecture: string; variant?: string; version?: string} {
   const parts = platform.trim().toLowerCase().split('/').filter(Boolean)
   const os = parts[0] ?? ''
   const architecture = parts[1] ?? ''
   if (os === 'windows') {
-    // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`);
-    // arm64 defaults to variant v8, matching how registry entries are normalised.
+    // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`),
+    // unless it is a lone variant like `v8` (`windows/arm64/v8`); arm64 defaults to v8.
+    if (parts[2] && !parts[3] && /^v\d+$/.test(parts[2])) {
+      return {os, architecture, variant: parts[2]}
+    }
     return {os, architecture, variant: parts[3] ?? (architecture === 'arm64' ? 'v8' : undefined), version: parts[2]}
   }
   const variant = parts[2] ?? (architecture === 'arm64' ? 'v8' : undefined)
   return {os, architecture, variant}
 }
 
+/**
+ * Filters the diff results from {@link findDiffImages} to only the requested platforms.
+ * Pass `['all']` to return every differing platform without filtering.
+ * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
+ */
 export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap): ImageInfo[] {
   const diffImages = findDiffImages(image1, image2)
 

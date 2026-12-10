@@ -34697,7 +34697,7 @@ class ContainerRegistry {
             architecture: entry.architecture,
             digest: entry.digest,
             os: entry.os,
-            variant: entry.variant ? entry.variant : entry.architecture === 'arm64' ? 'v8' : undefined,
+            variant: entry.variant ? entry.variant : entry.architecture.toLowerCase() === 'arm64' ? 'v8' : undefined,
             version: entry.version,
             layers: await this.getLayers(entry.digest, image.repository, token),
         });
@@ -34735,7 +34735,7 @@ class ContainerRegistry {
             architecture,
             digest: dockerContentDigest,
             os,
-            variant: variant ? variant : architecture === 'arm64' ? 'v8' : undefined,
+            variant: variant ? variant : architecture.toLowerCase() === 'arm64' ? 'v8' : undefined,
             version,
             // Layers are already in the manifest fetched above — no second fetch needed.
             layers: (singleManifest.layers ?? []).map((layer) => layer.digest),
@@ -34753,7 +34753,9 @@ class ContainerRegistry {
 function runCredentialHelper(helperName, registry) {
     const binary = `docker-credential-${helperName}`;
     debug(`Trying credential helper "${binary}" for ${registry}`);
-    const child = spawnSync(binary, ['get'], { input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000 });
+    // killSignal SIGKILL: the default SIGTERM can be ignored by a hung helper,
+    // which would leave spawnSync blocked past the timeout.
+    const child = spawnSync(binary, ['get'], { input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000, killSignal: 'SIGKILL' });
     if (child.error) {
         const code = child.error.code;
         if (code === 'ENOENT' || code === 'ETIMEDOUT') {
@@ -34957,10 +34959,58 @@ async function fetchToken(url, headers, errorPrefix) {
  *   Bearer realm="https://auth.example.com/token",service="registry.example.com"
  *   Bearer realm=https://auth.example.com/token,service=registry.example.com
  */
-/** Last two DNS labels of a hostname (`example.com` for `auth.example.com`) — a registrable-domain heuristic. */
+// Common two-label public suffixes where the registrable domain is three labels deep.
+const multiLabelSuffixes = new Set([
+    'co.uk',
+    'com.au',
+    'co.nz',
+    'co.jp',
+    'com.br',
+    'com.cn',
+    'co.kr',
+    'com.tw',
+    'co.in',
+    'com.mx',
+    'co.za',
+    'com.sg',
+    'com.hk',
+    'co.il',
+    'com.ar',
+    'com.pl',
+    'co.id',
+    'com.my',
+    'com.ph',
+    'com.vn',
+    'co.th',
+    'com.tr',
+    'com.sa',
+    'co.ae',
+    'com.co',
+    'com.pe',
+    'com.ve',
+    'co.ke',
+    'com.ng',
+    'com.pk',
+    'com.bd',
+    'com.np',
+    'com.lk',
+]);
+/**
+ * Registrable domain of a hostname (`example.com` for `auth.example.com`,
+ * `example.co.uk` for `auth.example.co.uk`). IP literals return themselves so
+ * they only ever compare equal to the exact same address.
+ * shortcut: built-in multi-label suffix list, not the full Public Suffix List;
+ * swap in a PSL parser if arbitrary suffixes need exact handling.
+ */
 function registrableDomain(hostname) {
-    const host = hostname.toLowerCase().split(':')[0] ?? '';
-    return host.split('.').filter(Boolean).slice(-2).join('.');
+    const raw = hostname.toLowerCase();
+    const host = raw.startsWith('[') ? (raw.split(']')[0]?.slice(1) ?? '') : (raw.split(':')[0] ?? '');
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+        return host;
+    }
+    const labels = host.split('.').filter(Boolean);
+    const lastTwo = labels.slice(-2).join('.');
+    return multiLabelSuffixes.has(lastTwo) ? labels.slice(-3).join('.') : lastTwo;
 }
 function parseBearerChallenge(header) {
     if (!header.toLowerCase().startsWith('bearer '))
@@ -35056,7 +35106,7 @@ class GenericRegistry extends ContainerRegistry {
             }
             // Credentials must not be forwarded to a token endpoint on an unrelated domain:
             // the realm belongs to whoever answered the probe, trusted or not. Legitimate
-            // token services live on the same registrable domain as the registry
+            // token services live on the registry's registrable domain
             // (e.g. auth.example.com for registry.example.com, auth.docker.io for Docker Hub).
             let realmHostname = '';
             try {
@@ -35163,11 +35213,6 @@ function findDiffImages(set1, set2) {
     }
     return diffImages;
 }
-/**
- * Parses a Docker image reference string into its registry, image path, and tag components.
- * Official Docker Hub images (e.g. `nginx`) are expanded to `library/nginx`.
- * Defaults to registry `docker.io` and tag `latest` when not specified.
- */
 /** Splits a trimmed reference into its name part and tag/digest reference. */
 function splitReferenceAndTag(trimmed, original) {
     const atIndex = trimmed.indexOf('@');
@@ -35216,6 +35261,11 @@ function resolveRegistryAndImage(reference, original) {
     }
     return { registry, image };
 }
+/**
+ * Parses a Docker image reference string into its registry, image path, and tag components.
+ * Official Docker Hub images (e.g. `nginx`) are expanded to `library/nginx`.
+ * Defaults to registry `docker.io` and tag `latest` when not specified.
+ */
 function parseImageInput(imageString) {
     const trimmed = imageString.trim();
     if (!trimmed) {
@@ -35225,23 +35275,26 @@ function parseImageInput(imageString) {
     const { registry, image } = resolveRegistryAndImage(reference, imageString);
     return { registry, image, tag };
 }
-/**
- * Filters the diff results from {@link findDiffImages} to only the requested platforms.
- * Pass `['all']` to return every differing platform without filtering.
- * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
- */
 function parsePlatform(platform) {
     const parts = platform.trim().toLowerCase().split('/').filter(Boolean);
     const os = parts[0] ?? '';
     const architecture = parts[1] ?? '';
     if (os === 'windows') {
-        // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`);
-        // arm64 defaults to variant v8, matching how registry entries are normalised.
+        // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`),
+        // unless it is a lone variant like `v8` (`windows/arm64/v8`); arm64 defaults to v8.
+        if (parts[2] && !parts[3] && /^v\d+$/.test(parts[2])) {
+            return { os, architecture, variant: parts[2] };
+        }
         return { os, architecture, variant: parts[3] ?? (architecture === 'arm64' ? 'v8' : undefined), version: parts[2] };
     }
     const variant = parts[2] ?? (architecture === 'arm64' ? 'v8' : undefined);
     return { os, architecture, variant };
 }
+/**
+ * Filters the diff results from {@link findDiffImages} to only the requested platforms.
+ * Pass `['all']` to return every differing platform without filtering.
+ * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
+ */
 function getDiffs(platforms, image1, image2) {
     const diffImages = findDiffImages(image1, image2);
     const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean);
@@ -35385,8 +35438,11 @@ async function run() {
         const diffPlatforms = [];
         diffs.forEach((diff) => {
             // Windows platform strings put the version before the variant (`windows/arm64/10.0.20348/v8`),
-            // matching how getDiffs parses them back.
-            const tail = diff.os === 'windows' ? [diff.version, diff.variant] : [diff.variant, diff.version];
+            // matching how getDiffs parses them back. A versionless windows/arm64 diff omits the
+            // default v8 variant — the parser supplies it back, and emitting it would be read as a version.
+            const isWindows = diff.os.toLowerCase() === 'windows';
+            const omitDefaultV8 = isWindows && !diff.version && diff.architecture.toLowerCase() === 'arm64' && diff.variant === 'v8';
+            const tail = isWindows ? [diff.version, omitDefaultV8 ? undefined : diff.variant] : [diff.variant, diff.version];
             const str = `${diff.os}/${diff.architecture}${tail
                 .filter(Boolean)
                 .map((part) => `/${part}`)

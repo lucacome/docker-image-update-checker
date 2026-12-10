@@ -36,10 +36,59 @@ export interface StaticBearerConfig {
  *   Bearer realm="https://auth.example.com/token",service="registry.example.com"
  *   Bearer realm=https://auth.example.com/token,service=registry.example.com
  */
-/** Last two DNS labels of a hostname (`example.com` for `auth.example.com`) — a registrable-domain heuristic. */
+// Common two-label public suffixes where the registrable domain is three labels deep.
+const multiLabelSuffixes = new Set([
+  'co.uk',
+  'com.au',
+  'co.nz',
+  'co.jp',
+  'com.br',
+  'com.cn',
+  'co.kr',
+  'com.tw',
+  'co.in',
+  'com.mx',
+  'co.za',
+  'com.sg',
+  'com.hk',
+  'co.il',
+  'com.ar',
+  'com.pl',
+  'co.id',
+  'com.my',
+  'com.ph',
+  'com.vn',
+  'co.th',
+  'com.tr',
+  'com.sa',
+  'co.ae',
+  'com.co',
+  'com.pe',
+  'com.ve',
+  'co.ke',
+  'com.ng',
+  'com.pk',
+  'com.bd',
+  'com.np',
+  'com.lk',
+])
+
+/**
+ * Registrable domain of a hostname (`example.com` for `auth.example.com`,
+ * `example.co.uk` for `auth.example.co.uk`). IP literals return themselves so
+ * they only ever compare equal to the exact same address.
+ * shortcut: built-in multi-label suffix list, not the full Public Suffix List;
+ * swap in a PSL parser if arbitrary suffixes need exact handling.
+ */
 function registrableDomain(hostname: string): string {
-  const host = hostname.toLowerCase().split(':')[0] ?? ''
-  return host.split('.').filter(Boolean).slice(-2).join('.')
+  const raw = hostname.toLowerCase()
+  const host = raw.startsWith('[') ? (raw.split(']')[0]?.slice(1) ?? '') : (raw.split(':')[0] ?? '')
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return host
+  }
+  const labels = host.split('.').filter(Boolean)
+  const lastTwo = labels.slice(-2).join('.')
+  return multiLabelSuffixes.has(lastTwo) ? labels.slice(-3).join('.') : lastTwo
 }
 
 function parseBearerChallenge(header: string): {realm: string; service?: string} | null {
@@ -143,7 +192,7 @@ export class GenericRegistry extends ContainerRegistry {
 
       // Credentials must not be forwarded to a token endpoint on an unrelated domain:
       // the realm belongs to whoever answered the probe, trusted or not. Legitimate
-      // token services live on the same registrable domain as the registry
+      // token services live on the registry's registrable domain
       // (e.g. auth.example.com for registry.example.com, auth.docker.io for Docker Hub).
       let realmHostname = ''
       try {

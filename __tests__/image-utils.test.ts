@@ -486,6 +486,8 @@ describe('getDiffs', () => {
     expect(getDiffs(['windows/arm64'], base, img)).toHaveLength(1)
     expect(getDiffs(['windows/arm64/10.0.20348'], base, img)).toHaveLength(1)
     expect(getDiffs(['windows/arm64/10.0.20348/v8'], base, img)).toHaveLength(1)
+    // A lone v8 segment is a variant, not a version, so it still matches.
+    expect(getDiffs(['windows/arm64/v8'], base, img)).toHaveLength(1)
   })
 
   it('should match explicit arm64 variants exactly', () => {

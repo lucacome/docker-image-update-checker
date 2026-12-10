@@ -269,6 +269,29 @@ describe('GenericRegistry — discovery mode', () => {
       expect(fetch).toHaveBeenCalledTimes(1)
     })
 
+    it('should distinguish registrable domains under co.uk and require exact IP matches', async () => {
+      const getTokenOn = async (hostname: string): Promise<string> => {
+        const local = new GenericRegistry(hostname)
+        jest.spyOn(local as unknown as {getCredentials: () => undefined}, 'getCredentials').mockReturnValue(undefined)
+        return (local as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
+      }
+
+      // Unrelated host under the same public suffix must not match.
+      jest.mocked(fetch).mockResolvedValueOnce(mockBearerChallenge('https://auth.attacker.co.uk/token', 'registry.example.co.uk'))
+      await expect(getTokenOn('registry.example.co.uk')).resolves.toBe('')
+
+      // Sibling host on the same registrable domain still works.
+      jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(mockBearerChallenge('https://auth.example.co.uk/token', 'registry.example.co.uk'))
+        .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      await expect(getTokenOn('registry.example.co.uk')).resolves.toBe('generic-token')
+
+      // A different IP literal must not match.
+      jest.mocked(fetch).mockResolvedValueOnce(mockBearerChallenge('https://127.0.0.2/token', '127.0.0.1'))
+      await expect(getTokenOn('127.0.0.1')).resolves.toBe('')
+    })
+
     it('should return empty string when the registry is fully open (200 response)', async () => {
       jest.mocked(fetch).mockResolvedValueOnce(mockOpenRegistry())
 
@@ -605,18 +628,19 @@ describe('GenericRegistry — getImageInfo flows', () => {
     expect(imageMap.get('windows|amd64||10.0.20348')?.digest).toBe('sha256:win2022')
   })
 
-  it('should normalise platform casing in map keys', async () => {
+  it('should normalise platform casing in map keys and the arm64 default variant', async () => {
     const list = {
       schemaVersion: 2,
-      manifests: [{digest: 'sha256:amd64digest', platform: {architecture: 'AMD64', os: 'Linux'}}],
+      manifests: [{digest: 'sha256:arm64digest', platform: {architecture: 'ARM64', os: 'Linux'}}],
     }
     jest
       .mocked(fetch)
       .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
       .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
-      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+      .mockResolvedValueOnce(mockResponse(ARM64_LAYERS))
 
     const imageMap = await registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})
-    expect(imageMap.has('linux|amd64||')).toBe(true)
+    expect(imageMap.has('linux|arm64|v8|')).toBe(true)
+    expect(imageMap.get('linux|arm64|v8|')?.variant).toBe('v8')
   })
 })

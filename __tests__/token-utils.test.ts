@@ -61,7 +61,7 @@ describe('fetchToken', () => {
     await expect(fetchToken('https://example.com/token', {}, 'prefix')).rejects.toThrow('prefix: 401 Unauthorized - bad credentials')
   })
 
-  it('throws a TokenFetchError carrying the HTTP status on non-ok response', async () => {
+  it('should throw a TokenFetchError carrying the HTTP status on non-ok response', async () => {
     jest.mocked(fetch).mockResolvedValue(mockResponse({ok: false, status: 403, statusText: 'Forbidden', body: 'denied'}))
     const err = await fetchToken('https://example.com/token', {}, 'prefix').catch((e: unknown) => e)
     expect(err).toBeInstanceOf(TokenFetchError)

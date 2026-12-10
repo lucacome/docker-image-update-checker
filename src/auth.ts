@@ -17,7 +17,9 @@ export interface DockerAuth {
 function runCredentialHelper(helperName: string, registry: string): DockerAuth | undefined {
   const binary = `docker-credential-${helperName}`
   core.debug(`Trying credential helper "${binary}" for ${registry}`)
-  const child = spawnSync(binary, ['get'], {input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000})
+  // killSignal SIGKILL: the default SIGTERM can be ignored by a hung helper,
+  // which would leave spawnSync blocked past the timeout.
+  const child = spawnSync(binary, ['get'], {input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000, killSignal: 'SIGKILL'})
 
   if (child.error) {
     const code = (child.error as NodeJS.ErrnoException).code

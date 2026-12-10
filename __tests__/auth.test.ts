@@ -136,6 +136,11 @@ describe('getRegistryAuth', () => {
       error: Object.assign(new Error('spawnSync docker-credential-badhelper ETIMEDOUT'), {code: 'ETIMEDOUT'}),
     })
     expect(getRegistryAuth(REGISTRY)).toBeUndefined()
+    expect(spawnSyncMock).toHaveBeenCalledWith(
+      'docker-credential-badhelper',
+      ['get'],
+      expect.objectContaining({timeout: 10_000, killSignal: 'SIGKILL'}),
+    )
   })
 
   it('should return undefined when credential fields have non-string types', () => {

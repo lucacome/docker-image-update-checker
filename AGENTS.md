@@ -104,10 +104,10 @@ src/token-utils.ts        → HTTP token fetch helpers
 
 ```bash
 yarn test                                        # run all tests
-yarn test -- --testPathPattern=token-utils       # run a single test file by name
-yarn test -- --testPathPattern=image-utils       # another single file
-yarn test -- -t "should return diff images"      # run tests matching a name pattern
-yarn test -- --testPathPattern=generic-registry -t "getToken"  # file + name filter combined
+yarn test --testPathPatterns=token-utils       # run a single test file by name
+yarn test --testPathPatterns=image-utils       # another single file
+yarn test -t "should return diff images"       # run tests matching a name pattern
+yarn test --testPathPatterns=generic-registry -t "getToken"  # file + name filter combined
 ```
 
 ### Lint / Format

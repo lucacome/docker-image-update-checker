@@ -135,8 +135,11 @@ export async function run(): Promise<void> {
     const diffPlatforms: string[] = []
     diffs.forEach((diff) => {
       // Windows platform strings put the version before the variant (`windows/arm64/10.0.20348/v8`),
-      // matching how getDiffs parses them back.
-      const tail = diff.os === 'windows' ? [diff.version, diff.variant] : [diff.variant, diff.version]
+      // matching how getDiffs parses them back. A versionless windows/arm64 diff omits the
+      // default v8 variant — the parser supplies it back, and emitting it would be read as a version.
+      const isWindows = diff.os.toLowerCase() === 'windows'
+      const omitDefaultV8 = isWindows && !diff.version && diff.architecture.toLowerCase() === 'arm64' && diff.variant === 'v8'
+      const tail = isWindows ? [diff.version, omitDefaultV8 ? undefined : diff.variant] : [diff.variant, diff.version]
       const str = `${diff.os}/${diff.architecture}${tail
         .filter(Boolean)
         .map((part) => `/${part}`)
