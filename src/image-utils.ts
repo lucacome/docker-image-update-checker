@@ -17,16 +17,19 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
   for (const [key, obj1] of set1) {
     // Exact key first; if that misses, allow a match that differs only by version
     // when either side has no version (registries report os.version inconsistently
-    // between single manifests and manifest lists).
-    const obj2 =
+    // between single manifests and manifest lists), comparing case-insensitively.
+    const fallback =
       set2.get(key) ??
       [...set2.values()].find(
         (entry) =>
-          entry.os === obj1.os &&
-          entry.architecture === obj1.architecture &&
-          entry.variant === obj1.variant &&
+          entry.os.toLowerCase() === obj1.os.toLowerCase() &&
+          entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
+          (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
           (!obj1.version || !entry.version),
       )
+    // Keep the base version on the diff entry when the matched target entry has
+    // none, so version-specific platform filters still see it.
+    const obj2 = fallback && !fallback.version && obj1.version ? {...fallback, version: obj1.version} : fallback
     if (!obj2) {
       // The platform exists in the base image but not in the target — that is a diff.
       // Surface the base platform with no digest/layers so callers can report it
@@ -135,8 +138,9 @@ function parsePlatform(platform: string): {os: string; architecture: string; var
   const os = parts[0] ?? ''
   const architecture = parts[1] ?? ''
   if (os === 'windows') {
-    // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`).
-    return {os, architecture, variant: parts[3], version: parts[2]}
+    // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`);
+    // arm64 defaults to variant v8, matching how registry entries are normalised.
+    return {os, architecture, variant: parts[3] ?? (architecture === 'arm64' ? 'v8' : undefined), version: parts[2]}
   }
   const variant = parts[2] ?? (architecture === 'arm64' ? 'v8' : undefined)
   return {os, architecture, variant}

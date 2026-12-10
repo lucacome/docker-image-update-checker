@@ -228,11 +228,11 @@ Named registries are entries in the config table there — a hostname plus a `St
   `ZodError` into a plain `Error` with URL context); follow that pattern for any new response parsing
 - `fetchToken` in `token-utils.ts` produces structured error messages with an `errorPrefix`
   for caller context; follow the same pattern in new token implementations
-- Token failures throw `TokenFetchError` carrying the HTTP `status`; `GenericRegistry.getToken`
-  maps an anonymous 403 to `NotFoundError` (some registries deny nonexistent repos — e.g. GHCR —
-  at the token step, before any manifest fetch). All fetches carry a 30s `AbortSignal.timeout`;
-  the credential-helper spawn in `auth.ts` has a 10s timeout and a missing/hung helper falls back
-  to anonymous instead of failing
+- Token failures throw `TokenFetchError` carrying the HTTP `status` (a 403 stays an error: some
+  registries, e.g. GHCR, return it for both missing and private repos, indistinguishably).
+  Manifest and token fetches carry a 30s `AbortSignal.timeout`; the `/v2/` discovery probe and
+  the credential-helper spawn in `auth.ts` use 10s, and a missing/hung helper falls back to
+  anonymous instead of failing
 - Never swallow errors silently; rethrow or log with `core.warning()` / `core.error()`
 
 ### Logging

@@ -134,7 +134,13 @@ export async function run(): Promise<void> {
 
     const diffPlatforms: string[] = []
     diffs.forEach((diff) => {
-      const str = `${diff.os}/${diff.architecture}${diff.variant ? `/${diff.variant}` : ''}${diff.version ? `/${diff.version}` : ''}`
+      // Windows platform strings put the version before the variant (`windows/arm64/10.0.20348/v8`),
+      // matching how getDiffs parses them back.
+      const tail = diff.os === 'windows' ? [diff.version, diff.variant] : [diff.variant, diff.version]
+      const str = `${diff.os}/${diff.architecture}${tail
+        .filter(Boolean)
+        .map((part) => `/${part}`)
+        .join('')}`
       core.info(`- ${str}`)
       diffPlatforms.push(str)
     })

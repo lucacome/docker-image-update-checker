@@ -34526,7 +34526,7 @@ const LayersManifestSchema = object({
 });
 /** Generates a stable map key for an {@link ImageInfo} from its os, architecture, variant, and version. */
 function generateKey(obj) {
-    return [obj.os, obj.architecture, obj.variant || '', obj.version || ''].join('|');
+    return [obj.os.toLowerCase(), obj.architecture.toLowerCase(), (obj.variant || '').toLowerCase(), obj.version || ''].join('|');
 }
 /** Encodes one URL path segment; keeps ':' (legal in a segment and required in digests). */
 function encodeSegment(segment) {
@@ -34809,11 +34809,15 @@ function getRegistryAuth(registry) {
         warning('No Docker config found');
     }
     const registryAuth = config?.auths?.[registry];
-    if (registryAuth?.username && registryAuth?.password) {
+    // The config is only cast, not schema-validated — check field types before use
+    // so malformed values (e.g. a numeric `auth`) fall through instead of throwing.
+    const username = typeof registryAuth?.username === 'string' ? registryAuth.username : undefined;
+    const password = typeof registryAuth?.password === 'string' ? registryAuth.password : undefined;
+    if (username && password) {
         debug(`Using username/password credentials for ${registry}`);
-        return { username: registryAuth.username, password: registryAuth.password };
+        return { username, password };
     }
-    if (registryAuth?.auth) {
+    if (typeof registryAuth?.auth === 'string' && registryAuth.auth) {
         debug(`No username/password fields for ${registry} — falling back to base64-encoded auth field`);
         const decoded = Buffer.from(registryAuth.auth, 'base64').toString('utf8');
         const colonIdx = decoded.indexOf(':');
@@ -34827,13 +34831,13 @@ function getRegistryAuth(registry) {
     }
     // Per-registry credential helper (e.g. set by `gcloud auth configure-docker`)
     const credHelper = config?.credHelpers?.[registry];
-    if (credHelper) {
+    if (typeof credHelper === 'string' && credHelper) {
         const result = runCredentialHelper(credHelper, registry);
         if (result)
             return result;
     }
     // Global credential store (e.g. osxkeychain, secretservice, pass)
-    if (config?.credsStore) {
+    if (typeof config?.credsStore === 'string' && config.credsStore) {
         const result = runCredentialHelper(config.credsStore, registry);
         if (result)
             return result;
@@ -34925,6 +34929,11 @@ async function fetchToken(url, headers, errorPrefix) {
  *   Bearer realm="https://auth.example.com/token",service="registry.example.com"
  *   Bearer realm=https://auth.example.com/token,service=registry.example.com
  */
+/** Last two DNS labels of a hostname (`example.com` for `auth.example.com`) — a registrable-domain heuristic. */
+function registrableDomain(hostname) {
+    const host = hostname.toLowerCase().split(':')[0] ?? '';
+    return host.split('.').filter(Boolean).slice(-2).join('.');
+}
 function parseBearerChallenge(header) {
     if (!header.toLowerCase().startsWith('bearer '))
         return null;
@@ -35017,6 +35026,22 @@ class GenericRegistry extends ContainerRegistry {
                 warning(`GenericRegistry: refusing non-HTTPS Bearer realm "${parsed.realm}" from ${url}`);
                 return;
             }
+            // Credentials must not be forwarded to a token endpoint on an unrelated domain:
+            // the realm belongs to whoever answered the probe, trusted or not. Legitimate
+            // token services live on the same registrable domain as the registry
+            // (e.g. auth.example.com for registry.example.com, auth.docker.io for Docker Hub).
+            let realmHostname = '';
+            try {
+                realmHostname = new URL(parsed.realm).hostname;
+            }
+            catch {
+                warning(`GenericRegistry: refusing invalid Bearer realm "${parsed.realm}" from ${url}`);
+                return;
+            }
+            if (registrableDomain(realmHostname) !== registrableDomain(this.hostname)) {
+                warning(`GenericRegistry: refusing Bearer realm "${parsed.realm}" from ${url} — domain differs from registry host ${this.hostname}`);
+                return;
+            }
             debug(`GenericRegistry: discovered Bearer realm="${parsed.realm}" service="${parsed.service ?? '(none)'}"`);
             this.challenge = parsed;
         }
@@ -35047,20 +35072,11 @@ class GenericRegistry extends ContainerRegistry {
         if (auth) {
             headers['Authorization'] = buildBasicAuthHeader(auth.username, auth.password);
         }
-        try {
-            return await fetchToken(tokenUrl, headers, `Failed to fetch token for ${this.displayName} from ${tokenUrl}`);
-        }
-        catch (e) {
-            // Some registries (e.g. GHCR) answer 403 at the token step for a repository
-            // that does not exist when no credentials are supplied. Classify that as
-            // not-found so the caller can treat the image as needing a first build.
-            // With credentials present, a 403 means bad credentials — keep failing.
-            // (401 is deliberately not mapped: it usually means "private repo, log in".)
-            if (!auth && e instanceof TokenFetchError && e.status === 403) {
-                throw new NotFoundError(tokenUrl, e.status);
-            }
-            throw e;
-        }
+        // A 403 here is deliberately NOT classified as not-found: registries like GHCR
+        // return the same 403 for a missing repo and for a private repo without access,
+        // and an anonymous manifest probe cannot tell them apart either (both 401).
+        // Preserving the error avoids falsely reporting needs-building for private images.
+        return fetchToken(tokenUrl, headers, `Failed to fetch token for ${this.displayName} from ${tokenUrl}`);
     }
     credentials;
     credentialsResolved = false;
@@ -35082,12 +35098,15 @@ function findDiffImages(set1, set2) {
     for (const [key, obj1] of set1) {
         // Exact key first; if that misses, allow a match that differs only by version
         // when either side has no version (registries report os.version inconsistently
-        // between single manifests and manifest lists).
-        const obj2 = set2.get(key) ??
-            [...set2.values()].find((entry) => entry.os === obj1.os &&
-                entry.architecture === obj1.architecture &&
-                entry.variant === obj1.variant &&
+        // between single manifests and manifest lists), comparing case-insensitively.
+        const fallback = set2.get(key) ??
+            [...set2.values()].find((entry) => entry.os.toLowerCase() === obj1.os.toLowerCase() &&
+                entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
+                (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
                 (!obj1.version || !entry.version));
+        // Keep the base version on the diff entry when the matched target entry has
+        // none, so version-specific platform filters still see it.
+        const obj2 = fallback && !fallback.version && obj1.version ? { ...fallback, version: obj1.version } : fallback;
         if (!obj2) {
             // The platform exists in the base image but not in the target — that is a diff.
             // Surface the base platform with no digest/layers so callers can report it
@@ -35190,8 +35209,9 @@ function parsePlatform(platform) {
     const os = parts[0] ?? '';
     const architecture = parts[1] ?? '';
     if (os === 'windows') {
-        // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`).
-        return { os, architecture, variant: parts[3], version: parts[2] };
+        // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`);
+        // arm64 defaults to variant v8, matching how registry entries are normalised.
+        return { os, architecture, variant: parts[3] ?? (architecture === 'arm64' ? 'v8' : undefined), version: parts[2] };
     }
     const variant = parts[2] ?? (architecture === 'arm64' ? 'v8' : undefined);
     return { os, architecture, variant };
@@ -35333,7 +35353,13 @@ async function run() {
         debug(`Differences: ${JSON.stringify(diffs, null, 2)}`);
         const diffPlatforms = [];
         diffs.forEach((diff) => {
-            const str = `${diff.os}/${diff.architecture}${diff.variant ? `/${diff.variant}` : ''}${diff.version ? `/${diff.version}` : ''}`;
+            // Windows platform strings put the version before the variant (`windows/arm64/10.0.20348/v8`),
+            // matching how getDiffs parses them back.
+            const tail = diff.os === 'windows' ? [diff.version, diff.variant] : [diff.variant, diff.version];
+            const str = `${diff.os}/${diff.architecture}${tail
+                .filter(Boolean)
+                .map((part) => `/${part}`)
+                .join('')}`;
             info(`- ${str}`);
             diffPlatforms.push(str);
         });

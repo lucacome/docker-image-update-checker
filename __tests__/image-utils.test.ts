@@ -73,7 +73,10 @@ describe('findDiffImages', () => {
     expect(findDiffImages(set1, sameLayers)).toEqual([])
 
     const diffLayers: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd2', layers: ['old']}]])
-    expect(findDiffImages(set1, diffLayers)).toEqual([{os: 'windows', architecture: 'amd64', digest: 'd2', layers: ['old']}])
+    // The diff entry keeps the base version so version-specific filters can see it.
+    expect(findDiffImages(set1, diffLayers)).toEqual([
+      {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd2', layers: ['old']},
+    ])
   })
 
   it('should not match platforms with different versions on both sides', () => {
@@ -84,6 +87,12 @@ describe('findDiffImages', () => {
       ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd2', layers: ['l1']}],
     ])
     expect(findDiffImages(set1, set2)).toEqual([{os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: '', layers: []}])
+  })
+
+  it('should match platforms case-insensitively', () => {
+    const set1: ImageMap = new Map([['Linux|AMD64||', {os: 'Linux', architecture: 'AMD64', digest: 'd1', layers: ['l1', 'l2']}]])
+    const set2: ImageMap = new Map([['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['l1', 'l2']}]])
+    expect(findDiffImages(set1, set2)).toEqual([])
   })
 
   it('should treat empty base layers as a diff only when the target has layers', () => {
@@ -417,6 +426,34 @@ describe('getDiffs', () => {
     expect(getDiffs(['windows/amd64/10.0.20348'], base, img)).toHaveLength(1)
     expect(getDiffs(['windows/amd64/10.0.17763'], base, img)).toEqual([])
     expect(getDiffs(['windows/amd64'], base, img)).toHaveLength(1)
+  })
+
+  it('should keep the base version on a fallback-matched diff', () => {
+    const base: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd1', layers: ['l1']}],
+    ])
+    const img: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd2', layers: ['old']}]])
+    const diffs = getDiffs(['windows/amd64/10.0.20348'], base, img)
+    expect(diffs).toHaveLength(1)
+    expect(diffs[0]?.version).toBe('10.0.20348')
+  })
+
+  it('should match windows/arm64 platforms', () => {
+    const base: ImageMap = new Map([
+      [
+        'windows|arm64|v8|10.0.20348',
+        {os: 'windows', architecture: 'arm64', variant: 'v8', version: '10.0.20348', digest: 'd1', layers: ['l1']},
+      ],
+    ])
+    const img: ImageMap = new Map([
+      [
+        'windows|arm64|v8|10.0.20348',
+        {os: 'windows', architecture: 'arm64', variant: 'v8', version: '10.0.20348', digest: 'd2', layers: ['old']},
+      ],
+    ])
+    expect(getDiffs(['windows/arm64'], base, img)).toHaveLength(1)
+    expect(getDiffs(['windows/arm64/10.0.20348'], base, img)).toHaveLength(1)
+    expect(getDiffs(['windows/arm64/10.0.20348/v8'], base, img)).toHaveLength(1)
   })
 
   it('should match explicit arm64 variants exactly', () => {

@@ -79,7 +79,7 @@ export type ImageMap = Map<string, ImageInfo>
 
 /** Generates a stable map key for an {@link ImageInfo} from its os, architecture, variant, and version. */
 function generateKey(obj: ImageInfo): string {
-  return [obj.os, obj.architecture, obj.variant || '', obj.version || ''].join('|')
+  return [obj.os.toLowerCase(), obj.architecture.toLowerCase(), (obj.variant || '').toLowerCase(), obj.version || ''].join('|')
 }
 
 /** Encodes one URL path segment; keeps ':' (legal in a segment and required in digests). */

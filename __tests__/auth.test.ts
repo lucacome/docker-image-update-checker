@@ -46,8 +46,11 @@ function spawnFailed() {
 // ---------------------------------------------------------------------------
 
 describe('getRegistryAuth', () => {
+  let originalDockerConfig: string | undefined
+
   beforeEach(() => {
     configDir = mkdtempSync(join(tmpdir(), 'docker-image-checker-test-'))
+    originalDockerConfig = process.env['DOCKER_CONFIG']
     process.env['DOCKER_CONFIG'] = configDir
     mockConfig(undefined)
     spawnSyncMock.mockReturnValue(spawnFailed())
@@ -55,7 +58,11 @@ describe('getRegistryAuth', () => {
 
   afterEach(() => {
     rmSync(configDir, {recursive: true, force: true})
-    delete process.env['DOCKER_CONFIG']
+    if (originalDockerConfig === undefined) {
+      delete process.env['DOCKER_CONFIG']
+    } else {
+      process.env['DOCKER_CONFIG'] = originalDockerConfig
+    }
   })
 
   it('should return undefined when no Docker config exists', () => {
@@ -128,6 +135,14 @@ describe('getRegistryAuth', () => {
       signal: 'SIGTERM',
       error: Object.assign(new Error('spawnSync docker-credential-badhelper ETIMEDOUT'), {code: 'ETIMEDOUT'}),
     })
+    expect(getRegistryAuth(REGISTRY)).toBeUndefined()
+  })
+
+  it('should return undefined when credential fields have non-string types', () => {
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({auths: {[REGISTRY]: {auth: 123}}}))
+    expect(getRegistryAuth(REGISTRY)).toBeUndefined()
+
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({credsStore: 42}))
     expect(getRegistryAuth(REGISTRY)).toBeUndefined()
   })
 

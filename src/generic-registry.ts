@@ -1,7 +1,7 @@
 import * as core from '@actions/core'
-import {ContainerRegistry, NotFoundError} from './registry.js'
+import {ContainerRegistry} from './registry.js'
 import {DockerAuth, getRegistryAuth} from './auth.js'
-import {buildBasicAuthHeader, TokenFetchError, fetchToken} from './token-utils.js'
+import {buildBasicAuthHeader, fetchToken} from './token-utils.js'
 
 /**
  * Static Bearer token configuration for registries whose token endpoint is already known.
@@ -36,6 +36,12 @@ export interface StaticBearerConfig {
  *   Bearer realm="https://auth.example.com/token",service="registry.example.com"
  *   Bearer realm=https://auth.example.com/token,service=registry.example.com
  */
+/** Last two DNS labels of a hostname (`example.com` for `auth.example.com`) — a registrable-domain heuristic. */
+function registrableDomain(hostname: string): string {
+  const host = hostname.toLowerCase().split(':')[0] ?? ''
+  return host.split('.').filter(Boolean).slice(-2).join('.')
+}
+
 function parseBearerChallenge(header: string): {realm: string; service?: string} | null {
   if (!header.toLowerCase().startsWith('bearer ')) return null
   const params = header.slice('bearer '.length)
@@ -135,6 +141,24 @@ export class GenericRegistry extends ContainerRegistry {
         return
       }
 
+      // Credentials must not be forwarded to a token endpoint on an unrelated domain:
+      // the realm belongs to whoever answered the probe, trusted or not. Legitimate
+      // token services live on the same registrable domain as the registry
+      // (e.g. auth.example.com for registry.example.com, auth.docker.io for Docker Hub).
+      let realmHostname = ''
+      try {
+        realmHostname = new URL(parsed.realm).hostname
+      } catch {
+        core.warning(`GenericRegistry: refusing invalid Bearer realm "${parsed.realm}" from ${url}`)
+        return
+      }
+      if (registrableDomain(realmHostname) !== registrableDomain(this.hostname)) {
+        core.warning(
+          `GenericRegistry: refusing Bearer realm "${parsed.realm}" from ${url} — domain differs from registry host ${this.hostname}`,
+        )
+        return
+      }
+
       core.debug(`GenericRegistry: discovered Bearer realm="${parsed.realm}" service="${parsed.service ?? '(none)'}"`)
       this.challenge = parsed
     } finally {
@@ -169,19 +193,11 @@ export class GenericRegistry extends ContainerRegistry {
       headers['Authorization'] = buildBasicAuthHeader(auth.username, auth.password)
     }
 
-    try {
-      return await fetchToken(tokenUrl, headers, `Failed to fetch token for ${this.displayName} from ${tokenUrl}`)
-    } catch (e) {
-      // Some registries (e.g. GHCR) answer 403 at the token step for a repository
-      // that does not exist when no credentials are supplied. Classify that as
-      // not-found so the caller can treat the image as needing a first build.
-      // With credentials present, a 403 means bad credentials — keep failing.
-      // (401 is deliberately not mapped: it usually means "private repo, log in".)
-      if (!auth && e instanceof TokenFetchError && e.status === 403) {
-        throw new NotFoundError(tokenUrl, e.status)
-      }
-      throw e
-    }
+    // A 403 here is deliberately NOT classified as not-found: registries like GHCR
+    // return the same 403 for a missing repo and for a private repo without access,
+    // and an anonymous manifest probe cannot tell them apart either (both 401).
+    // Preserving the error avoids falsely reporting needs-building for private images.
+    return fetchToken(tokenUrl, headers, `Failed to fetch token for ${this.displayName} from ${tokenUrl}`)
   }
 
   private credentials?: DockerAuth

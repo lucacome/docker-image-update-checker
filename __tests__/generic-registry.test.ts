@@ -84,7 +84,7 @@ describe('GenericRegistry — static config mode', () => {
       )
     })
 
-    it('should throw NotFoundError when the token request is denied anonymously (403)', async () => {
+    it('should keep the token error on anonymous 403 (ambiguous: missing or private repo)', async () => {
       jest.mocked(fetch).mockResolvedValueOnce({
         ok: false,
         status: 403,
@@ -94,9 +94,10 @@ describe('GenericRegistry — static config mode', () => {
         text: jest.fn().mockResolvedValue('denied'),
       } as unknown as Response)
 
-      await expect((registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')).rejects.toThrow(
-        'Image not found',
-      )
+      await expect((registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')).rejects.toMatchObject({
+        name: 'TokenFetchError',
+        status: 403,
+      })
     })
 
     it('should keep the token error on anonymous 401 (not a missing repo)', async () => {
@@ -136,6 +137,7 @@ describe('GenericRegistry — static config mode', () => {
 
     it('should look up Docker Hub credentials under the URL credential key and memoize them', () => {
       const dir = mkdtempSync(join(tmpdir(), 'docker-image-checker-test-'))
+      const originalDockerConfig = process.env['DOCKER_CONFIG']
       process.env['DOCKER_CONFIG'] = dir
       try {
         const file = join(dir, 'config.json')
@@ -150,7 +152,11 @@ describe('GenericRegistry — static config mode', () => {
         expect(instance.getCredentials()).toEqual({username: 'u', password: 'p'})
       } finally {
         rmSync(dir, {recursive: true, force: true})
-        delete process.env['DOCKER_CONFIG']
+        if (originalDockerConfig === undefined) {
+          delete process.env['DOCKER_CONFIG']
+        } else {
+          process.env['DOCKER_CONFIG'] = originalDockerConfig
+        }
       }
     })
 
@@ -247,6 +253,15 @@ describe('GenericRegistry — discovery mode', () => {
   describe('getToken — no Bearer challenge', () => {
     it('should refuse a non-HTTPS Bearer realm and return empty string', async () => {
       jest.mocked(fetch).mockResolvedValueOnce(mockBearerChallenge('http://auth.example.com/token', HOSTNAME))
+
+      const token = await (registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
+
+      expect(token).toBe('')
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+
+    it('should refuse a Bearer realm on an unrelated domain and return empty string', async () => {
+      jest.mocked(fetch).mockResolvedValueOnce(mockBearerChallenge('https://auth.attacker.net/token', HOSTNAME))
 
       const token = await (registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
 
@@ -588,5 +603,20 @@ describe('GenericRegistry — getImageInfo flows', () => {
     expect(imageMap.size).toBe(2)
     expect(imageMap.get('windows|amd64||10.0.17763')?.digest).toBe('sha256:win2019')
     expect(imageMap.get('windows|amd64||10.0.20348')?.digest).toBe('sha256:win2022')
+  })
+
+  it('should normalise platform casing in map keys', async () => {
+    const list = {
+      schemaVersion: 2,
+      manifests: [{digest: 'sha256:amd64digest', platform: {architecture: 'AMD64', os: 'Linux'}}],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})
+    expect(imageMap.has('linux|amd64||')).toBe(true)
   })
 })

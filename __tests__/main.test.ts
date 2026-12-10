@@ -299,7 +299,7 @@ describe('run', () => {
     expect(core.setOutput).not.toHaveBeenCalledWith('needs-building', expect.anything())
   })
 
-  it('should set needs-building=true when the image token request is denied anonymously (e.g. GHCR missing repo)', async () => {
+  it('should fail when the image token request is denied anonymously (403: missing or private repo)', async () => {
     jest
       .mocked(fetch)
       .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
@@ -311,9 +311,8 @@ describe('run', () => {
 
     await run()
 
-    expect(core.setOutput).toHaveBeenCalledWith('needs-building', true)
-    expect(core.setOutput).toHaveBeenCalledWith('needs-updating', true)
-    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.setFailed).toHaveBeenCalled()
+    expect(core.setOutput).not.toHaveBeenCalledWith('needs-building', expect.anything())
   })
 
   it('should probe an unknown registry only once when base and image share it', async () => {

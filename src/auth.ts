@@ -93,12 +93,16 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
 
   const registryAuth = config?.auths?.[registry]
 
-  if (registryAuth?.username && registryAuth?.password) {
+  // The config is only cast, not schema-validated — check field types before use
+  // so malformed values (e.g. a numeric `auth`) fall through instead of throwing.
+  const username = typeof registryAuth?.username === 'string' ? registryAuth.username : undefined
+  const password = typeof registryAuth?.password === 'string' ? registryAuth.password : undefined
+  if (username && password) {
     core.debug(`Using username/password credentials for ${registry}`)
-    return {username: registryAuth.username, password: registryAuth.password}
+    return {username, password}
   }
 
-  if (registryAuth?.auth) {
+  if (typeof registryAuth?.auth === 'string' && registryAuth.auth) {
     core.debug(`No username/password fields for ${registry} — falling back to base64-encoded auth field`)
     const decoded = Buffer.from(registryAuth.auth, 'base64').toString('utf8')
     const colonIdx = decoded.indexOf(':')
@@ -114,13 +118,13 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
 
   // Per-registry credential helper (e.g. set by `gcloud auth configure-docker`)
   const credHelper = config?.credHelpers?.[registry]
-  if (credHelper) {
+  if (typeof credHelper === 'string' && credHelper) {
     const result = runCredentialHelper(credHelper, registry)
     if (result) return result
   }
 
   // Global credential store (e.g. osxkeychain, secretservice, pass)
-  if (config?.credsStore) {
+  if (typeof config?.credsStore === 'string' && config.credsStore) {
     const result = runCredentialHelper(config.credsStore, registry)
     if (result) return result
   }
