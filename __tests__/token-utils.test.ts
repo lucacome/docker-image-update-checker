@@ -1,5 +1,5 @@
 import {jest, describe, it, expect, beforeEach} from '@jest/globals'
-import {buildBasicAuthHeader, fetchToken} from '../src/token-utils.js'
+import {buildBasicAuthHeader, fetchToken, TokenFetchError} from '../src/token-utils.js'
 
 function mockResponse(opts: {
   ok: boolean
@@ -50,12 +50,22 @@ describe('fetchToken', () => {
   it('passes url and headers to fetch', async () => {
     jest.mocked(fetch).mockResolvedValue(mockResponse({ok: true, status: 200, body: JSON.stringify({token: 'tok'})}))
     await fetchToken('https://example.com/token', {Authorization: 'Bearer xyz'}, 'prefix')
-    expect(fetch).toHaveBeenCalledWith('https://example.com/token', {headers: {Authorization: 'Bearer xyz'}})
+    expect(fetch).toHaveBeenCalledWith(
+      'https://example.com/token',
+      expect.objectContaining({headers: {Authorization: 'Bearer xyz'}, signal: expect.any(AbortSignal)}),
+    )
   })
 
   it('throws with status and body on non-ok response', async () => {
     jest.mocked(fetch).mockResolvedValue(mockResponse({ok: false, status: 401, statusText: 'Unauthorized', body: 'bad credentials'}))
     await expect(fetchToken('https://example.com/token', {}, 'prefix')).rejects.toThrow('prefix: 401 Unauthorized - bad credentials')
+  })
+
+  it('throws a TokenFetchError carrying the HTTP status on non-ok response', async () => {
+    jest.mocked(fetch).mockResolvedValue(mockResponse({ok: false, status: 403, statusText: 'Forbidden', body: 'denied'}))
+    const err = await fetchToken('https://example.com/token', {}, 'prefix').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(TokenFetchError)
+    expect(err).toMatchObject({status: 403})
   })
 
   it('throws without body details when non-ok response has empty body', async () => {

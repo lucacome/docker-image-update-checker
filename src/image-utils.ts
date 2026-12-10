@@ -15,12 +15,36 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
   const diffImages: ImageInfo[] = []
 
   for (const [key, obj1] of set1) {
-    const obj2 = set2.get(key)
-    if (obj2) {
-      const obj1LayersInObj2 = obj1.layers.every((layer) => obj2.layers.includes(layer))
-      if (!obj1LayersInObj2) {
+    // Exact key first; if that misses, allow a match that differs only by version
+    // when either side has no version (registries report os.version inconsistently
+    // between single manifests and manifest lists).
+    const obj2 =
+      set2.get(key) ??
+      [...set2.values()].find(
+        (entry) =>
+          entry.os === obj1.os &&
+          entry.architecture === obj1.architecture &&
+          entry.variant === obj1.variant &&
+          (!obj1.version || !entry.version),
+      )
+    if (!obj2) {
+      // The platform exists in the base image but not in the target — that is a diff.
+      // Surface the base platform with no digest/layers so callers can report it
+      // without pretending the target has the base manifest.
+      diffImages.push({...obj1, digest: '', layers: []})
+      continue
+    }
+    if (obj1.layers.length === 0) {
+      // A base manifest with no layers carries no verifiable content: it only
+      // differs when the target actually has layers.
+      if (obj2.layers.length > 0) {
         diffImages.push(obj2)
       }
+      continue
+    }
+    const obj1LayersInObj2 = obj1.layers.every((layer) => obj2.layers.includes(layer))
+    if (!obj1LayersInObj2) {
+      diffImages.push(obj2)
     }
   }
 
@@ -39,28 +63,60 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
  * Defaults to registry `docker.io` and tag `latest` when not specified.
  */
 export function parseImageInput(imageString: string): ImageInput {
-  const defaultRegistry = 'docker.io'
+  const trimmed = imageString.trim()
+  if (!trimmed) {
+    throw new Error('Image reference must not be empty')
+  }
 
-  // Find the tag colon: the first ':' that appears after the last '/'
-  // This correctly handles host:port registries like localhost:5000/repo/image:tag
-  const lastSlash = imageString.lastIndexOf('/')
-  const tagColon = imageString.indexOf(':', lastSlash + 1)
-  let reference: string, tag: string
-  if (tagColon !== -1) {
-    reference = imageString.slice(0, tagColon)
-    tag = imageString.slice(tagColon + 1)
+  let reference: string
+  let tag: string
+  const atIndex = trimmed.indexOf('@')
+  if (atIndex !== -1) {
+    // Digest reference, e.g. `user/app@sha256:abc...` or `nginx:1.0@sha256:abc...`.
+    // The digest is used as the manifest reference, exactly like a tag.
+    reference = trimmed.slice(0, atIndex)
+    tag = trimmed.slice(atIndex + 1)
+    if (!reference || !tag) {
+      throw new Error(`Invalid image reference: ${imageString}`)
+    }
+    const lastSlash = reference.lastIndexOf('/')
+    const tagColon = reference.indexOf(':', lastSlash + 1)
+    if (tagColon !== -1) {
+      reference = reference.slice(0, tagColon)
+    }
   } else {
-    reference = imageString
-    tag = 'latest'
+    // Find the tag colon: the first ':' that appears after the last '/'
+    // This correctly handles host:port registries like localhost:5000/repo/image:tag
+    const lastSlash = trimmed.lastIndexOf('/')
+    const tagColon = trimmed.indexOf(':', lastSlash + 1)
+    if (tagColon !== -1) {
+      reference = trimmed.slice(0, tagColon)
+      tag = trimmed.slice(tagColon + 1)
+    } else {
+      reference = trimmed
+      tag = 'latest'
+    }
+    if (!reference || !tag) {
+      throw new Error(`Invalid image reference: ${imageString}`)
+    }
   }
 
   const parts = reference.split('/')
-  const firstPart = parts[0]
+  if (parts.some((part) => part === '')) {
+    throw new Error(`Invalid image reference: ${imageString}`)
+  }
+  const firstPart = parts[0] ?? ''
   const isExplicitRegistry = firstPart.includes('.') || firstPart.includes(':') || firstPart === 'localhost'
-  const registry = (isExplicitRegistry ? parts.shift() : defaultRegistry) ?? defaultRegistry
+  const registryRaw = (isExplicitRegistry ? parts.shift() : undefined) ?? 'docker.io'
+  const registryLower = registryRaw.toLowerCase()
+  // All Docker Hub host aliases mean docker.io (and official images get the library/ prefix).
+  const registry = ['docker.io', 'index.docker.io', 'registry-1.docker.io'].includes(registryLower) ? 'docker.io' : registryLower
 
-  const isOfficialImage = registry === defaultRegistry && parts.length === 1
+  const isOfficialImage = registry === 'docker.io' && parts.length === 1
   const image = isOfficialImage ? `library/${parts.join('/')}` : parts.join('/')
+  if (!image) {
+    throw new Error(`Invalid image reference: ${imageString}`)
+  }
 
   return {
     registry,
@@ -74,18 +130,35 @@ export function parseImageInput(imageString: string): ImageInput {
  * Pass `['all']` to return every differing platform without filtering.
  * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
  */
+function parsePlatform(platform: string): {os: string; architecture: string; variant?: string; version?: string} {
+  const parts = platform.trim().toLowerCase().split('/').filter(Boolean)
+  const os = parts[0] ?? ''
+  const architecture = parts[1] ?? ''
+  if (os === 'windows') {
+    // For Windows the third segment is the OS version (e.g. `windows/amd64/10.0.20348`).
+    return {os, architecture, variant: parts[3], version: parts[2]}
+  }
+  const variant = parts[2] ?? (architecture === 'arm64' ? 'v8' : undefined)
+  return {os, architecture, variant}
+}
+
 export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap): ImageInfo[] {
   const diffImages = findDiffImages(image1, image2)
 
-  if (platforms.length === 1 && platforms[0] === 'all') {
+  const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean)
+  if (wanted.length === 0 || wanted.includes('all')) {
     return diffImages
-  } else {
-    return diffImages.filter((diffImage) => {
-      return platforms.some((platform) => {
-        platform = platform.includes('arm64') && !platform.includes('v8') ? platform + '/v8' : platform
-
-        return platform.includes(`${diffImage.os}/${diffImage.architecture}${diffImage.variant ? `/${diffImage.variant}` : ''}`)
-      })
-    })
   }
+
+  const wantedPlatforms = wanted.map(parsePlatform)
+  return diffImages.filter((diffImage) => {
+    const variant = diffImage.variant?.toLowerCase() ?? (diffImage.architecture === 'arm64' ? 'v8' : undefined)
+    return wantedPlatforms.some(
+      (platform) =>
+        platform.os === diffImage.os.toLowerCase() &&
+        platform.architecture === diffImage.architecture.toLowerCase() &&
+        platform.variant === variant &&
+        (platform.version === undefined || platform.version === diffImage.version?.toLowerCase()),
+    )
+  })
 }

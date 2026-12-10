@@ -1,7 +1,7 @@
 import * as core from '@actions/core'
-import {ContainerRegistry} from './registry.js'
+import {ContainerRegistry, NotFoundError} from './registry.js'
 import {DockerAuth, getRegistryAuth} from './auth.js'
-import {buildBasicAuthHeader, fetchToken} from './token-utils.js'
+import {buildBasicAuthHeader, TokenFetchError, fetchToken} from './token-utils.js'
 
 /**
  * Static Bearer token configuration for registries whose token endpoint is already known.
@@ -130,6 +130,11 @@ export class GenericRegistry extends ContainerRegistry {
         return
       }
 
+      if (!parsed.realm.toLowerCase().startsWith('https://')) {
+        core.warning(`GenericRegistry: refusing non-HTTPS Bearer realm "${parsed.realm}" from ${url}`)
+        return
+      }
+
       core.debug(`GenericRegistry: discovered Bearer realm="${parsed.realm}" service="${parsed.service ?? '(none)'}"`)
       this.challenge = parsed
     } finally {
@@ -164,10 +169,29 @@ export class GenericRegistry extends ContainerRegistry {
       headers['Authorization'] = buildBasicAuthHeader(auth.username, auth.password)
     }
 
-    return fetchToken(tokenUrl, headers, `Failed to fetch token for ${this.displayName} from ${tokenUrl}`)
+    try {
+      return await fetchToken(tokenUrl, headers, `Failed to fetch token for ${this.displayName} from ${tokenUrl}`)
+    } catch (e) {
+      // Some registries (e.g. GHCR) answer 403 at the token step for a repository
+      // that does not exist when no credentials are supplied. Classify that as
+      // not-found so the caller can treat the image as needing a first build.
+      // With credentials present, a 403 means bad credentials — keep failing.
+      // (401 is deliberately not mapped: it usually means "private repo, log in".)
+      if (!auth && e instanceof TokenFetchError && e.status === 403) {
+        throw new NotFoundError(tokenUrl, e.status)
+      }
+      throw e
+    }
   }
 
+  private credentials?: DockerAuth
+  private credentialsResolved = false
+
   protected getCredentials(): DockerAuth | undefined {
-    return getRegistryAuth(this.credentialKey)
+    if (!this.credentialsResolved) {
+      this.credentials = getRegistryAuth(this.credentialKey)
+      this.credentialsResolved = true
+    }
+    return this.credentials
   }
 }

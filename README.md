@@ -41,12 +41,12 @@ By default this action checks differences across all platforms (e.g. `linux/amd6
 
 ## Outputs
 
-| Name             | Type   | Description                                                                                                               |
-| ---------------- | ------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `needs-updating` | String | `true` if any platform needs updating, `false` otherwise                                                                  |
-| `needs-building` | String | `true` if the image does not exist and must be built for the first time, `false` otherwise                                |
-| `diff-images`    | String | Comma-separated list of platforms that need updating, e.g. `linux/amd64,linux/arm64`                                      |
-| `diff-json`      | String | JSON array of objects — one per platform — each with `os`, `architecture`, `variant`, `digest`, and `layers` fields       |
+| Name             | Type   | Description                                                                                                                    |
+| ---------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `needs-updating` | String | `true` if any platform needs updating, `false` otherwise                                                                       |
+| `needs-building` | String | `true` if the image does not exist and must be built for the first time, `false` otherwise                                     |
+| `diff-images`    | String | Comma-separated list of platforms that need updating, e.g. `linux/amd64,linux/arm64`                                           |
+| `diff-json`      | String | JSON array of objects — one per platform — each with `os`, `architecture`, `variant`, `version`, `digest`, and `layers` fields |
 
 ## Runners
 

@@ -1,6 +1,8 @@
 import * as core from '@actions/core'
-import {Docker} from '@docker/actions-toolkit/lib/docker/docker.js'
+import {existsSync, readFileSync} from 'fs'
 import {spawnSync} from 'child_process'
+import {homedir} from 'os'
+import {join} from 'path'
 
 export interface DockerAuth {
   username: string
@@ -15,9 +17,15 @@ export interface DockerAuth {
 function runCredentialHelper(helperName: string, registry: string): DockerAuth | undefined {
   const binary = `docker-credential-${helperName}`
   core.debug(`Trying credential helper "${binary}" for ${registry}`)
-  const child = spawnSync(binary, ['get'], {input: `${registry}\n`, encoding: 'utf-8'})
+  const child = spawnSync(binary, ['get'], {input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000})
 
   if (child.error) {
+    const code = (child.error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ETIMEDOUT') {
+      // Helper not installed (or hung): fall back to anonymous/other methods instead of failing.
+      core.warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : 'timed out'} — ignoring it`)
+      return undefined
+    }
     throw new Error(`Credential helper ${binary} failed to execute: ${child.error.message}`)
   }
 
@@ -43,6 +51,12 @@ function runCredentialHelper(helperName: string, registry: string): DockerAuth |
   }
 }
 
+interface DockerConfig {
+  auths?: Record<string, {username?: string; password?: string; auth?: string}>
+  credsStore?: string
+  credHelpers?: Record<string, string>
+}
+
 /**
  * Resolves Docker credentials for the given registry from the local Docker config file.
  *
@@ -54,8 +68,25 @@ function runCredentialHelper(helperName: string, registry: string): DockerAuth |
  *
  * Returns undefined if no credentials are found by any method.
  */
+/** Reads the Docker config file (`$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`). */
+function readDockerConfig(): DockerConfig | undefined {
+  const dir = process.env['DOCKER_CONFIG'] || join(homedir(), '.docker')
+  const file = join(dir, 'config.json')
+  if (!existsSync(file)) {
+    return undefined
+  }
+  return JSON.parse(readFileSync(file, {encoding: 'utf-8'})) as DockerConfig
+}
+
 export function getRegistryAuth(registry: string): DockerAuth | undefined {
-  const config = Docker.configFile()
+  let config: DockerConfig | undefined
+  try {
+    config = readDockerConfig()
+  } catch (e) {
+    // A malformed config file must not fail anonymous pulls.
+    core.warning(`Failed to read Docker config: ${e instanceof Error ? e.message : String(e)} — falling back to anonymous`)
+    return undefined
+  }
   if (!config) {
     core.warning('No Docker config found')
   }
@@ -82,7 +113,7 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
   }
 
   // Per-registry credential helper (e.g. set by `gcloud auth configure-docker`)
-  const credHelper = (config as {credHelpers?: Record<string, string>} | undefined)?.credHelpers?.[registry]
+  const credHelper = config?.credHelpers?.[registry]
   if (credHelper) {
     const result = runCredentialHelper(credHelper, registry)
     if (result) return result

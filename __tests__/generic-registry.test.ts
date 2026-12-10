@@ -1,5 +1,9 @@
 import {jest, describe, it, expect, beforeEach} from '@jest/globals'
+import {mkdtempSync, rmSync, writeFileSync} from 'fs'
+import {tmpdir} from 'os'
+import {join} from 'path'
 import {GenericRegistry} from '../src/generic-registry.js'
+import {getRegistryInstance} from '../src/main.js'
 import {mockResponse} from './registry-test-utils.js'
 
 const TOKEN_RESPONSE = {token: 'generic-token'}
@@ -74,7 +78,80 @@ describe('GenericRegistry — static config mode', () => {
 
       expect(token).toBe('generic-token')
       expect(fetch).toHaveBeenCalledTimes(1)
-      expect(fetch).toHaveBeenCalledWith(`${REALM}?service=${SERVICE}&scope=repository%3Amyorg%2Fmyrepo%3Apull`, {headers: {}})
+      expect(fetch).toHaveBeenCalledWith(
+        `${REALM}?service=${SERVICE}&scope=repository%3Amyorg%2Fmyrepo%3Apull`,
+        expect.objectContaining({headers: {}, signal: expect.any(AbortSignal)}),
+      )
+    })
+
+    it('should throw NotFoundError when the token request is denied anonymously (403)', async () => {
+      jest.mocked(fetch).mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        statusText: 'Forbidden',
+        headers: {get: () => null, entries: () => [][Symbol.iterator]()},
+        json: jest.fn(),
+        text: jest.fn().mockResolvedValue('denied'),
+      } as unknown as Response)
+
+      await expect((registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')).rejects.toThrow(
+        'Image not found',
+      )
+    })
+
+    it('should keep the token error on anonymous 401 (not a missing repo)', async () => {
+      jest.mocked(fetch).mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: {get: () => null, entries: () => [][Symbol.iterator]()},
+        json: jest.fn(),
+        text: jest.fn().mockResolvedValue('denied'),
+      } as unknown as Response)
+
+      await expect((registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')).rejects.toMatchObject({
+        name: 'TokenFetchError',
+        status: 401,
+      })
+    })
+
+    it('should keep the token error when credentials were supplied and denied', async () => {
+      jest
+        .spyOn(registry as unknown as {getCredentials: () => unknown}, 'getCredentials')
+        .mockReturnValue({username: 'user', password: 'pass'})
+      jest.mocked(fetch).mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        statusText: 'Forbidden',
+        headers: {get: () => null, entries: () => [][Symbol.iterator]()},
+        json: jest.fn(),
+        text: jest.fn().mockResolvedValue('denied'),
+      } as unknown as Response)
+
+      await expect((registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')).rejects.toMatchObject({
+        name: 'TokenFetchError',
+        status: 403,
+      })
+    })
+
+    it('should look up Docker Hub credentials under the URL credential key and memoize them', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'docker-image-checker-test-'))
+      process.env['DOCKER_CONFIG'] = dir
+      try {
+        const file = join(dir, 'config.json')
+        writeFileSync(file, JSON.stringify({auths: {'https://index.docker.io/v1/': {username: 'u', password: 'p'}}}))
+        const instance = getRegistryInstance('docker.io') as unknown as {
+          getCredentials: () => {username: string; password: string} | undefined
+        }
+        expect(instance.getCredentials()).toEqual({username: 'u', password: 'p'})
+
+        // Second lookup is memoized — config changes after first use are ignored.
+        writeFileSync(file, JSON.stringify({auths: {}}))
+        expect(instance.getCredentials()).toEqual({username: 'u', password: 'p'})
+      } finally {
+        rmSync(dir, {recursive: true, force: true})
+        delete process.env['DOCKER_CONFIG']
+      }
     })
 
     it('should use credentialKey override when looking up credentials', async () => {
@@ -168,6 +245,15 @@ describe('GenericRegistry — discovery mode', () => {
   })
 
   describe('getToken — no Bearer challenge', () => {
+    it('should refuse a non-HTTPS Bearer realm and return empty string', async () => {
+      jest.mocked(fetch).mockResolvedValueOnce(mockBearerChallenge('http://auth.example.com/token', HOSTNAME))
+
+      const token = await (registry as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
+
+      expect(token).toBe('')
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+
     it('should return empty string when the registry is fully open (200 response)', async () => {
       jest.mocked(fetch).mockResolvedValueOnce(mockOpenRegistry())
 
@@ -287,5 +373,220 @@ describe('GenericRegistry — discovery mode', () => {
       const layersHeaders = calls[2][1]?.headers as Record<string, string> | undefined
       expect(layersHeaders).not.toHaveProperty('Authorization')
     })
+  })
+})
+
+describe('GenericRegistry — getImageInfo flows', () => {
+  const MULTI_LIST = {
+    schemaVersion: 2,
+    mediaType: 'application/vnd.docker.distribution.manifest.list.v2+json',
+    manifests: [
+      {
+        mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+        digest: 'sha256:amd64digest',
+        size: 1000,
+        platform: {architecture: 'amd64', os: 'linux'},
+      },
+      {
+        mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+        digest: 'sha256:arm64digest',
+        size: 1000,
+        platform: {architecture: 'arm64', os: 'linux'},
+      },
+      {
+        mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+        digest: 'sha256:unknowndigest',
+        size: 100,
+        platform: {architecture: 'unknown', os: 'unknown'},
+      },
+    ],
+  }
+  const AMD64_LAYERS = {schemaVersion: 2, layers: [{digest: 'sha256:amd64layer1'}, {digest: 'sha256:amd64layer2'}]}
+  const ARM64_LAYERS = {schemaVersion: 2, layers: [{digest: 'sha256:arm64layer1'}]}
+  const SINGLE_MANIFEST = {
+    schemaVersion: 2,
+    mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+    config: {mediaType: 'application/vnd.docker.container.image.v1+json', size: 100, digest: 'sha256:singleconfig'},
+    layers: [{digest: 'sha256:singlelayer1'}, {digest: 'sha256:singlelayer2'}],
+  }
+  const SINGLE_BLOB_CONFIG = {architecture: 'amd64', os: 'linux'}
+
+  let registry: GenericRegistry
+
+  beforeEach(() => {
+    global.fetch = jest.fn() as jest.MockedFunction<typeof fetch>
+    registry = new GenericRegistry(HOSTNAME, {realm: 'https://auth.example.com/token', service: HOSTNAME})
+    jest.spyOn(registry as unknown as {getCredentials: () => undefined}, 'getCredentials').mockReturnValue(undefined)
+  })
+
+  it('should return ImageMap from a manifest list, skipping unknown platform and defaulting arm64 variant to v8', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(MULTI_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+      .mockResolvedValueOnce(mockResponse(ARM64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})
+
+    expect(imageMap.size).toBe(2)
+    expect(imageMap.get('linux|amd64||')?.layers).toEqual(['sha256:amd64layer1', 'sha256:amd64layer2'])
+    expect(imageMap.get('linux|arm64|v8|')?.variant).toBe('v8')
+    expect(fetch).toHaveBeenCalledTimes(4)
+  })
+
+  it('should return ImageMap from a single manifest without refetching it for layers', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(SINGLE_MANIFEST, {
+          'content-type': 'application/vnd.docker.distribution.manifest.v2+json',
+          'docker-content-digest': 'sha256:overalldigest',
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse(SINGLE_BLOB_CONFIG))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})
+
+    expect(imageMap.size).toBe(1)
+    expect(imageMap.get('linux|amd64||')?.digest).toBe('sha256:overalldigest')
+    expect(imageMap.get('linux|amd64||')?.layers).toEqual(['sha256:singlelayer1', 'sha256:singlelayer2'])
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
+  it('should throw with the actual content type when it is not recognised', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse({}, {'content-type': 'application/json'}))
+
+    await expect(registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})).rejects.toThrow(
+      'Unsupported content type: application/json',
+    )
+  })
+
+  it('should accept a content type with parameters such as charset', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(
+          {schemaVersion: 2, mediaType: 'application/vnd.oci.image.index.v1+json', manifests: MULTI_LIST.manifests.slice(0, 1)},
+          {'content-type': 'application/vnd.oci.image.index.v1+json; charset=utf-8'},
+        ),
+      )
+      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})
+    expect(imageMap.size).toBe(1)
+  })
+
+  it('should throw when docker-content-digest header is absent on a single manifest', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(SINGLE_MANIFEST, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+
+    await expect(registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})).rejects.toThrow(
+      'Missing docker-content-digest header for myorg/myimage:1.0.0',
+    )
+  })
+
+  it('should throw when blob config is missing required architecture or os fields', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(SINGLE_MANIFEST, {
+          'content-type': 'application/vnd.docker.distribution.manifest.v2+json',
+          'docker-content-digest': 'sha256:overalldigest',
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse({architecture: 'amd64'}))
+
+    await expect(registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})).rejects.toThrow(
+      `Invalid registry response from https://${HOSTNAME}/v2/myorg/myimage/blobs/sha256:singleconfig`,
+    )
+  })
+
+  it('should return empty layers when a platform manifest has no layers field', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, mediaType: 'application/vnd.docker.distribution.manifest.v2+json'}))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myrepo', tag: 'latest'})
+    expect(imageMap.get('linux|amd64||')?.layers).toEqual([])
+  })
+
+  it('should return empty layers when a single manifest has no layers field', async () => {
+    const noLayers = {
+      schemaVersion: 2,
+      mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+      config: {mediaType: 'application/vnd.docker.container.image.v1+json', size: 100, digest: 'sha256:singleconfig'},
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(noLayers, {
+          'content-type': 'application/vnd.docker.distribution.manifest.v2+json',
+          'docker-content-digest': 'sha256:overalldigest',
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse(SINGLE_BLOB_CONFIG))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})
+    expect(imageMap.get('linux|amd64||')?.layers).toEqual([])
+  })
+
+  it('should skip manifest entries with no platform field', async () => {
+    const list = {
+      schemaVersion: 2,
+      manifests: [{digest: 'sha256:amd64digest', platform: {architecture: 'amd64', os: 'linux'}}, {digest: 'sha256:noPlatformDigest'}],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})
+    expect(imageMap.size).toBe(1)
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
+  it('should throw when a manifest list has no usable platforms', async () => {
+    const list = {schemaVersion: 2, manifests: [{digest: 'sha256:nestedindex'}]}
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+
+    await expect(registry.getImageInfo({repository: 'library/nginx', tag: 'latest'})).rejects.toThrow('No usable platforms')
+  })
+
+  it('should keep windows entries with different os.version as separate platforms', async () => {
+    const list = {
+      schemaVersion: 2,
+      manifests: [
+        {digest: 'sha256:win2019', platform: {architecture: 'amd64', os: 'windows', 'os.version': '10.0.17763'}},
+        {digest: 'sha256:win2022', platform: {architecture: 'amd64', os: 'windows', 'os.version': '10.0.20348'}},
+      ],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, layers: [{digest: 'sha256:winlayer1'}]}))
+      .mockResolvedValueOnce(mockResponse({schemaVersion: 2, layers: [{digest: 'sha256:winlayer2'}]}))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/winimage', tag: 'latest'})
+
+    expect(imageMap.size).toBe(2)
+    expect(imageMap.get('windows|amd64||10.0.17763')?.digest).toBe('sha256:win2019')
+    expect(imageMap.get('windows|amd64||10.0.20348')?.digest).toBe('sha256:win2022')
   })
 })

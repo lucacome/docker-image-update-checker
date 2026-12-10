@@ -1,18 +1,7 @@
 import {jest, describe, it, expect, beforeEach, afterEach} from '@jest/globals'
 import * as core from '@actions/core'
-import {Util} from '@docker/actions-toolkit/lib/util.js'
 import {getRegistryInstance, run} from '../src/main.js'
 import {GenericRegistry} from '../src/generic-registry.js'
-import {DockerHub} from '../src/docker-hub.js'
-import {GitHubContainerRegistry} from '../src/github.js'
-import {QuayRegistry} from '../src/quay.js'
-import {ECRPublicRegistry, ECRPrivateRegistry} from '../src/ecr.js'
-import {GitLabContainerRegistry} from '../src/gitlab.js'
-import {DigitalOceanContainerRegistry} from '../src/digitalocean.js'
-import {GoogleContainerRegistry} from '../src/gcr.js'
-import {AzureContainerRegistry} from '../src/acr.js'
-import {GoogleArtifactRegistry} from '../src/gar.js'
-import {OracleContainerRegistry} from '../src/ocir.js'
 import {mockResponse} from './registry-test-utils.js'
 
 // ---------------------------------------------------------------------------
@@ -78,6 +67,32 @@ function mockNotFoundResponse(): Response {
   } as unknown as Response
 }
 
+function mockStatusResponse(status: number, statusText: string): Response {
+  return {
+    ok: false,
+    status,
+    statusText,
+    headers: {get: () => null, entries: () => [][Symbol.iterator]()},
+    json: jest.fn(),
+    text: jest.fn().mockResolvedValue('denied'),
+  } as unknown as Response
+}
+
+function mockBearerChallenge(realm: string, service: string): Response {
+  const wwwAuth = `Bearer realm="${realm}",service="${service}"`
+  return {
+    ok: false,
+    status: 401,
+    statusText: 'Unauthorized',
+    headers: {
+      get: (name: string) => (name.toLowerCase() === 'www-authenticate' ? wwwAuth : null),
+      entries: () => Object.entries({'www-authenticate': wwwAuth})[Symbol.iterator](),
+    },
+    json: jest.fn(),
+    text: jest.fn(),
+  } as unknown as Response
+}
+
 function mockServerErrorResponse(): Response {
   return {
     ok: false,
@@ -90,72 +105,96 @@ function mockServerErrorResponse(): Response {
 }
 
 describe('getRegistryInstance', () => {
-  describe('DockerHub routing', () => {
-    it('should route docker.io to DockerHub', () => {
-      expect(getRegistryInstance('docker.io')).toBeInstanceOf(DockerHub)
+  const scope = 'repository%3Amyorg%2Fmyrepo%3Apull'
+  const cases: {input: string; hostname: string; tokenUrl: string}[] = [
+    {
+      input: 'docker.io',
+      hostname: 'registry-1.docker.io',
+      tokenUrl: `https://auth.docker.io/token?service=registry.docker.io&scope=${scope}`,
+    },
+    {
+      input: 'index.docker.io',
+      hostname: 'registry-1.docker.io',
+      tokenUrl: `https://auth.docker.io/token?service=registry.docker.io&scope=${scope}`,
+    },
+    {
+      input: 'registry-1.docker.io',
+      hostname: 'registry-1.docker.io',
+      tokenUrl: `https://auth.docker.io/token?service=registry.docker.io&scope=${scope}`,
+    },
+    {input: 'ghcr.io', hostname: 'ghcr.io', tokenUrl: `https://ghcr.io/token?scope=${scope}`},
+    {input: 'GHCR.IO', hostname: 'ghcr.io', tokenUrl: `https://ghcr.io/token?scope=${scope}`},
+    {input: 'quay.io', hostname: 'quay.io', tokenUrl: `https://quay.io/v2/auth?service=quay.io&scope=${scope}`},
+    {input: 'public.ecr.aws', hostname: 'public.ecr.aws', tokenUrl: `https://public.ecr.aws/token/?service=public.ecr.aws&scope=${scope}`},
+    {
+      input: 'registry.gitlab.com',
+      hostname: 'registry.gitlab.com',
+      tokenUrl: `https://gitlab.com/jwt/auth?service=container_registry&scope=${scope}`,
+    },
+    {
+      input: 'registry.digitalocean.com',
+      hostname: 'registry.digitalocean.com',
+      tokenUrl: `https://api.digitalocean.com/v2/registry/auth?service=registry.digitalocean.com&scope=${scope}`,
+    },
+    {input: 'gcr.io', hostname: 'gcr.io', tokenUrl: `https://gcr.io/v2/token?service=gcr.io&scope=${scope}`},
+    {input: 'us.gcr.io', hostname: 'us.gcr.io', tokenUrl: `https://us.gcr.io/v2/token?service=us.gcr.io&scope=${scope}`},
+    {
+      input: 'myreg.azurecr.io',
+      hostname: 'myreg.azurecr.io',
+      tokenUrl: `https://myreg.azurecr.io/oauth2/token?service=myreg.azurecr.io&scope=${scope}`,
+    },
+    {
+      input: 'us-docker.pkg.dev',
+      hostname: 'us-docker.pkg.dev',
+      tokenUrl: `https://us-docker.pkg.dev/v2/token?service=us-docker.pkg.dev&scope=${scope}`,
+    },
+    {
+      input: '123456789.dkr.ecr.us-east-1.amazonaws.com',
+      hostname: '123456789.dkr.ecr.us-east-1.amazonaws.com',
+      tokenUrl: `https://123456789.dkr.ecr.us-east-1.amazonaws.com/?service=ecr.amazonaws.com&scope=${scope}`,
+    },
+    {
+      input: 'iad.ocir.io',
+      hostname: 'iad.ocir.io',
+      tokenUrl: `https://iad.ocir.io/20180419/docker/token?service=iad.ocir.io&scope=${scope}`,
+    },
+  ]
+
+  for (const c of cases) {
+    it(`should route ${c.input} to a client using ${c.tokenUrl} and host ${c.hostname}`, async () => {
+      global.fetch = jest.fn() as jest.MockedFunction<typeof fetch>
+      const instance = getRegistryInstance(c.input)
+      expect(instance).toBeInstanceOf(GenericRegistry)
+      jest.spyOn(instance as unknown as {getCredentials: () => undefined}, 'getCredentials').mockReturnValue(undefined)
+
+      jest.mocked(fetch).mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      const token = await (instance as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
+      expect(token).toBe('test-token')
+      expect(fetch).toHaveBeenCalledWith(c.tokenUrl, expect.objectContaining({headers: {}}))
+
+      jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+        .mockResolvedValueOnce(
+          mockResponse(BASE_MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}),
+        )
+        .mockResolvedValueOnce(mockResponse(BASE_LAYERS_MANIFEST, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+      await instance.getImageInfo({repository: 'myorg/myrepo', tag: 'latest'})
+      const calls = jest.mocked(fetch).mock.calls
+      expect(calls[2][0]).toBe(`https://${c.hostname}/v2/myorg/myrepo/manifests/latest`)
     })
+  }
 
-    it('should route index.docker.io to DockerHub', () => {
-      expect(getRegistryInstance('index.docker.io')).toBeInstanceOf(DockerHub)
-    })
+  it('should route an unknown hostname to discovery mode', async () => {
+    global.fetch = jest.fn() as jest.MockedFunction<typeof fetch>
+    const instance = getRegistryInstance('registry.example.com')
+    expect(instance).toBeInstanceOf(GenericRegistry)
+    jest.spyOn(instance as unknown as {getCredentials: () => undefined}, 'getCredentials').mockReturnValue(undefined)
 
-    it('should route registry-1.docker.io to DockerHub', () => {
-      expect(getRegistryInstance('registry-1.docker.io')).toBeInstanceOf(DockerHub)
-    })
-  })
-
-  it('should route ghcr.io to GitHubContainerRegistry', () => {
-    expect(getRegistryInstance('ghcr.io')).toBeInstanceOf(GitHubContainerRegistry)
-  })
-
-  it('should route quay.io to QuayRegistry', () => {
-    expect(getRegistryInstance('quay.io')).toBeInstanceOf(QuayRegistry)
-  })
-
-  it('should route public.ecr.aws to ECRPublicRegistry', () => {
-    expect(getRegistryInstance('public.ecr.aws')).toBeInstanceOf(ECRPublicRegistry)
-  })
-
-  it('should route *.dkr.ecr.*.amazonaws.com to ECRPrivateRegistry', () => {
-    expect(getRegistryInstance('123456789.dkr.ecr.us-east-1.amazonaws.com')).toBeInstanceOf(ECRPrivateRegistry)
-  })
-
-  it('should route registry.gitlab.com to GitLabContainerRegistry', () => {
-    expect(getRegistryInstance('registry.gitlab.com')).toBeInstanceOf(GitLabContainerRegistry)
-  })
-
-  it('should route registry.digitalocean.com to DigitalOceanContainerRegistry', () => {
-    expect(getRegistryInstance('registry.digitalocean.com')).toBeInstanceOf(DigitalOceanContainerRegistry)
-  })
-
-  it('should route gcr.io to GoogleContainerRegistry', () => {
-    expect(getRegistryInstance('gcr.io')).toBeInstanceOf(GoogleContainerRegistry)
-  })
-
-  it('should route *.gcr.io to GoogleContainerRegistry', () => {
-    expect(getRegistryInstance('us.gcr.io')).toBeInstanceOf(GoogleContainerRegistry)
-  })
-
-  it('should route *.azurecr.io to AzureContainerRegistry', () => {
-    expect(getRegistryInstance('myregistry.azurecr.io')).toBeInstanceOf(AzureContainerRegistry)
-  })
-
-  it('should route *.pkg.dev to GoogleArtifactRegistry', () => {
-    expect(getRegistryInstance('us-docker.pkg.dev')).toBeInstanceOf(GoogleArtifactRegistry)
-  })
-
-  it('should route *.ocir.io to OracleContainerRegistry', () => {
-    expect(getRegistryInstance('iad.ocir.io')).toBeInstanceOf(OracleContainerRegistry)
-  })
-
-  it('should route unknown hostname to GenericRegistry', () => {
-    expect(getRegistryInstance('registry.example.com')).toBeInstanceOf(GenericRegistry)
-  })
-
-  it('should route mixed-case input case-insensitively to the correct registry', () => {
-    expect(getRegistryInstance('Docker.IO')).toBeInstanceOf(DockerHub)
-    expect(getRegistryInstance('GHCR.IO')).toBeInstanceOf(GitHubContainerRegistry)
-    expect(getRegistryInstance('Quay.IO')).toBeInstanceOf(QuayRegistry)
+    jest.mocked(fetch).mockResolvedValueOnce(mockResponse({}))
+    const token = await (instance as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
+    expect(token).toBe('')
+    expect(jest.mocked(fetch).mock.calls[0][0]).toBe('https://registry.example.com/v2/')
   })
 })
 
@@ -169,9 +208,9 @@ describe('run', () => {
     jest.mocked(core.getInput).mockImplementation((name) => {
       if (name === 'base-image') return 'nginx:latest'
       if (name === 'image') return 'user/app:latest'
+      if (name === 'platforms') return 'all'
       return ''
     })
-    jest.spyOn(Util, 'getInputList').mockReturnValue(['all'])
     jest.spyOn(GenericRegistry.prototype as unknown as {getCredentials: () => undefined}, 'getCredentials').mockReturnValue(undefined)
   })
 
@@ -258,5 +297,79 @@ describe('run', () => {
 
     expect(core.setFailed).toHaveBeenCalled()
     expect(core.setOutput).not.toHaveBeenCalledWith('needs-building', expect.anything())
+  })
+
+  it('should set needs-building=true when the image token request is denied anonymously (e.g. GHCR missing repo)', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(BASE_MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}),
+      )
+      .mockResolvedValueOnce(mockResponse(BASE_LAYERS_MANIFEST, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+      .mockResolvedValueOnce(mockStatusResponse(403, 'Forbidden'))
+
+    await run()
+
+    expect(core.setOutput).toHaveBeenCalledWith('needs-building', true)
+    expect(core.setOutput).toHaveBeenCalledWith('needs-updating', true)
+    expect(core.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('should probe an unknown registry only once when base and image share it', async () => {
+    jest.mocked(core.getInput).mockImplementation((name) => {
+      if (name === 'base-image') return 'registry.example.com/myorg/base:latest'
+      if (name === 'image') return 'registry.example.com/myorg/app:latest'
+      if (name === 'platforms') return 'all'
+      return ''
+    })
+
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockBearerChallenge('https://auth.example.com/token', 'registry.example.com'))
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(BASE_MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}),
+      )
+      .mockResolvedValueOnce(mockResponse(BASE_LAYERS_MANIFEST, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(IMAGE_MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}),
+      )
+      .mockResolvedValueOnce(mockResponse(IMAGE_LAYERS_OUTDATED, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+
+    await run()
+
+    const probes = jest.mocked(fetch).mock.calls.filter((c) => c[0] === 'https://registry.example.com/v2/')
+    expect(probes).toHaveLength(1)
+    expect(core.setOutput).toHaveBeenCalledWith('needs-updating', true)
+    expect(core.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('should strip quotes around platform list items', async () => {
+    jest.mocked(core.getInput).mockImplementation((name) => {
+      if (name === 'base-image') return 'nginx:latest'
+      if (name === 'image') return 'user/app:latest'
+      if (name === 'platforms') return '"linux/amd64"'
+      return ''
+    })
+
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(BASE_MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}),
+      )
+      .mockResolvedValueOnce(mockResponse(BASE_LAYERS_MANIFEST, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(IMAGE_MANIFEST_LIST, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}),
+      )
+      .mockResolvedValueOnce(mockResponse(IMAGE_LAYERS_OUTDATED, {'content-type': 'application/vnd.docker.distribution.manifest.v2+json'}))
+
+    await run()
+
+    expect(core.setOutput).toHaveBeenCalledWith('needs-updating', true)
+    expect(core.setFailed).not.toHaveBeenCalled()
   })
 })

@@ -46,7 +46,52 @@ describe('findDiffImages', () => {
         digest: 'digest2',
         layers: ['layer1', 'layer2', 'layer3', 'layer4'],
       },
+      // linux/arm64/v8 exists in the base but not in the target — also a diff,
+      // reported with no digest (the target has no such manifest)
+      {
+        os: 'linux',
+        architecture: 'arm64',
+        variant: 'v8',
+        digest: '',
+        layers: [],
+      },
     ])
+  })
+
+  it('should return a diff entry when the target is missing a platform entirely', () => {
+    const set1: ImageMap = new Map([['linux/arm64/v8', {os: 'linux', architecture: 'arm64', variant: 'v8', digest: 'd1', layers: ['l1']}]])
+    expect(findDiffImages(set1, new Map())).toEqual([{os: 'linux', architecture: 'arm64', variant: 'v8', digest: '', layers: []}])
+  })
+
+  it('should match platforms differing only by a missing version', () => {
+    const set1: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd1', layers: ['l1', 'l2']}],
+    ])
+    const sameLayers: ImageMap = new Map([
+      ['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd2', layers: ['l1', 'l2', 'l3']}],
+    ])
+    expect(findDiffImages(set1, sameLayers)).toEqual([])
+
+    const diffLayers: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd2', layers: ['old']}]])
+    expect(findDiffImages(set1, diffLayers)).toEqual([{os: 'windows', architecture: 'amd64', digest: 'd2', layers: ['old']}])
+  })
+
+  it('should not match platforms with different versions on both sides', () => {
+    const set1: ImageMap = new Map([
+      ['windows|amd64||10.0.17763', {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd1', layers: ['l1']}],
+    ])
+    const set2: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd2', layers: ['l1']}],
+    ])
+    expect(findDiffImages(set1, set2)).toEqual([{os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: '', layers: []}])
+  })
+
+  it('should treat empty base layers as a diff only when the target has layers', () => {
+    const empty: ImageMap = new Map([['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd1', layers: []}]])
+    const alsoEmpty: ImageMap = new Map([['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: []}]])
+    const withLayers: ImageMap = new Map([['linux|amd64||', {os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['l1']}]])
+    expect(findDiffImages(empty, alsoEmpty)).toEqual([])
+    expect(findDiffImages(empty, withLayers)).toEqual([{os: 'linux', architecture: 'amd64', digest: 'd2', layers: ['l1']}])
   })
 
   it('should not return diff images when all layers from obj1 are in obj2', () => {
@@ -190,6 +235,35 @@ describe('parseImageInput', () => {
     expect(result).toEqual(expectedResult)
   })
 
+  it('should parse a digest reference', () => {
+    expect(parseImageInput('user/app@sha256:abc123')).toEqual({registry: 'docker.io', image: 'user/app', tag: 'sha256:abc123'})
+  })
+
+  it('should parse a tag plus digest reference', () => {
+    expect(parseImageInput('myreg.example.com/myorg/app:1.0@sha256:abc123')).toEqual({
+      registry: 'myreg.example.com',
+      image: 'myorg/app',
+      tag: 'sha256:abc123',
+    })
+  })
+
+  it('should expand official images for index.docker.io and registry-1.docker.io', () => {
+    expect(parseImageInput('index.docker.io/nginx:latest')).toEqual({registry: 'docker.io', image: 'library/nginx', tag: 'latest'})
+    expect(parseImageInput('registry-1.docker.io/nginx')).toEqual({registry: 'docker.io', image: 'library/nginx', tag: 'latest'})
+  })
+
+  it('should normalise registry case', () => {
+    expect(parseImageInput('Docker.IO/nginx:1.0')).toEqual({registry: 'docker.io', image: 'library/nginx', tag: '1.0'})
+  })
+
+  it('should throw on empty or malformed references', () => {
+    expect(() => parseImageInput('')).toThrow('must not be empty')
+    expect(() => parseImageInput('   ')).toThrow('must not be empty')
+    expect(() => parseImageInput('nginx:')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('@sha256:abc')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/app@')).toThrow('Invalid image reference')
+  })
+
   it('should parse three-component Docker Hub image as org/repo/subimage on docker.io', () => {
     const imageString = 'myorg/myrepo/subimage:tag'
     const expectedResult: ImageInput = {
@@ -309,5 +383,46 @@ describe('getDiffs', () => {
 
     const result = getDiffs(['windows/amd64'], image1, image2)
     expect(result).toEqual(expectedResult)
+  })
+
+  it('should match platforms case-insensitively', () => {
+    expect(getDiffs(['LINUX/AMD64'], image1, image2)).toHaveLength(1)
+    expect(getDiffs(['Linux/Arm64/V8'], image1, image2)).toHaveLength(1)
+  })
+
+  it('should return all diffs for an empty platform list', () => {
+    expect(getDiffs([], image1, image2)).toHaveLength(2)
+  })
+
+  it('should not match linux/arm against a linux/arm/v7 diff', () => {
+    const base: ImageMap = new Map([['linux|arm|v7|', {os: 'linux', architecture: 'arm', variant: 'v7', digest: 'd1', layers: ['l1']}]])
+    const img: ImageMap = new Map([['linux|arm|v7|', {os: 'linux', architecture: 'arm', variant: 'v7', digest: 'd2', layers: ['old']}]])
+    expect(getDiffs(['linux/arm'], base, img)).toEqual([])
+    expect(getDiffs(['linux/arm/v7'], base, img)).toHaveLength(1)
+  })
+
+  it('should not match linux/arm/v7 against a diff with no variant', () => {
+    const base: ImageMap = new Map([['linux|arm||', {os: 'linux', architecture: 'arm', digest: 'd1', layers: ['l1']}]])
+    const img: ImageMap = new Map([['linux|arm||', {os: 'linux', architecture: 'arm', digest: 'd2', layers: ['old']}]])
+    expect(getDiffs(['linux/arm/v7'], base, img)).toEqual([])
+  })
+
+  it('should match a windows version segment against the diff version', () => {
+    const base: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd1', layers: ['l1']}],
+    ])
+    const img: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd2', layers: ['old']}],
+    ])
+    expect(getDiffs(['windows/amd64/10.0.20348'], base, img)).toHaveLength(1)
+    expect(getDiffs(['windows/amd64/10.0.17763'], base, img)).toEqual([])
+    expect(getDiffs(['windows/amd64'], base, img)).toHaveLength(1)
+  })
+
+  it('should match explicit arm64 variants exactly', () => {
+    const base: ImageMap = new Map([['linux|arm64|v9|', {os: 'linux', architecture: 'arm64', variant: 'v9', digest: 'd1', layers: ['l1']}]])
+    const img: ImageMap = new Map([['linux|arm64|v9|', {os: 'linux', architecture: 'arm64', variant: 'v9', digest: 'd2', layers: ['old']}]])
+    expect(getDiffs(['linux/arm64/v9'], base, img)).toHaveLength(1)
+    expect(getDiffs(['linux/arm64'], base, img)).toEqual([])
   })
 })

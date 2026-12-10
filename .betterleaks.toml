@@ -1,0 +1,5 @@
+title = "docker-image-update-checker betterleaks config"
+
+[[allowlists]]
+description = "Unit test fixtures use fake username/password literals, never real secrets"
+paths = ['''^__tests__/auth\.test\.ts$''']
