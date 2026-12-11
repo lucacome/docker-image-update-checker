@@ -13,7 +13,7 @@ export async function readBodyWithLimit(response: Response): Promise<string> {
     if (Buffer.byteLength(text) > MAX_BODY_BYTES) {
       throw new Error(`response body exceeds ${MAX_BODY_BYTES} bytes`)
     }
-    return text
+    return text.replace(/^\uFEFF/, '')
   }
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
@@ -31,7 +31,10 @@ export async function readBodyWithLimit(response: Response): Promise<string> {
       chunks.push(result.value)
     }
   }
-  return Buffer.concat(chunks).toString('utf8')
+  // TextDecoder (unlike Buffer.toString) strips a leading BOM, matching the
+  // behaviour of Response.text()/json() that this replaces — JSON.parse would
+  // otherwise reject BOM-prefixed bodies.
+  return new TextDecoder().decode(Buffer.concat(chunks))
 }
 
 /** Truncates a string to MAX_ERROR_BODY_LENGTH characters, appending a marker if truncated. */

@@ -147,6 +147,12 @@ describe('fetchToken', () => {
     await expect(fetchToken('https://example.com/token', {}, 'prefix')).rejects.toThrow('prefix: response did not contain a valid token')
   })
 
+  it('returns token from a BOM-prefixed response body', async () => {
+    const body = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({token: 'bomtoken'}))])
+    jest.mocked(fetch).mockResolvedValue(new Response(body))
+    await expect(fetchToken('https://example.com/token', {}, 'prefix')).resolves.toBe('bomtoken')
+  })
+
   it('throws when a streamed success body exceeds the size limit', async () => {
     jest.mocked(fetch).mockResolvedValue(new Response('x'.repeat(8 * 1024 * 1024 + 1)))
     await expect(fetchToken('https://example.com/token', {}, 'prefix')).rejects.toThrow('exceeds')

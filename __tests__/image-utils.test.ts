@@ -95,6 +95,22 @@ describe('findDiffImages', () => {
     expect(findDiffImages(base, outdatedFirst)).toEqual([])
   })
 
+  it('should select the same fallback candidate regardless of entry order', () => {
+    const base: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd1', layers: ['l1']}]])
+    const older: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd-older', layers: ['old-a']}
+    const newer: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd-newer', layers: ['old-b']}
+    const olderFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.17763', older],
+      ['windows|amd64||10.0.20348', newer],
+    ])
+    const newerFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', newer],
+      ['windows|amd64||10.0.17763', older],
+    ])
+    expect(findDiffImages(base, olderFirst)).toEqual(findDiffImages(base, newerFirst))
+    expect(findDiffImages(base, newerFirst)[0]?.digest).toBe('d-older')
+  })
+
   it('should not match platforms with different versions on both sides', () => {
     const set1: ImageMap = new Map([
       ['windows|amd64||10.0.17763', {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd1', layers: ['l1']}],

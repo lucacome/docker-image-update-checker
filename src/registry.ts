@@ -15,7 +15,10 @@ export interface Image {
 // newlines, or slashes to corrupt those formats). Array caps bound the per-entry
 // fetch loop in imageInfoFromManifestList against hostile or broken responses.
 const PlatformFieldSchema = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)
-const DigestSchema = z.string().regex(/^[a-z0-9]+:[a-z0-9._-]{1,128}$/i)
+// OCI digest grammar (image-spec descriptor.md): algorithm is `[a-z0-9]+`
+// groups joined by [+._-], the encoded part is [a-zA-Z0-9=_-]+ — e.g.
+// `sha256+b64u:...==`. Length-capped on the encoded part.
+const DigestSchema = z.string().regex(/^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]{1,128}$/)
 
 /**
  * A single entry inside a manifest list / OCI image index.

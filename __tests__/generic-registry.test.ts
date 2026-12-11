@@ -647,6 +647,32 @@ describe('GenericRegistry — getImageInfo flows', () => {
     await expect(registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})).rejects.toThrow('Invalid registry response')
   })
 
+  it('should accept OCI digests with + algorithm separators and = padding', async () => {
+    const digest = 'sha256+b64u:LCa0a2j_xo_5m0U8HTBBNBNCLXBkg7-g-YpeiGJm564=='
+    const list = {schemaVersion: 2, manifests: [{digest, platform: {architecture: 'amd64', os: 'linux'}}]}
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})
+    expect(imageMap.get('linux|amd64||')?.digest).toBe(digest)
+  })
+
+  it('should parse a BOM-prefixed manifest response', async () => {
+    const bomBody = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(MANIFEST_LIST))])
+    const bomResponse = new Response(bomBody, {headers: {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}})
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(bomResponse)
+      .mockResolvedValueOnce(mockResponse(AMD64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myrepo', tag: 'latest'})
+    expect(imageMap.size).toBe(1)
+  })
+
   it('should throw when a manifest list has no usable platforms', async () => {
     const list = {schemaVersion: 2, manifests: [{digest: 'sha256:nestedindex'}]}
     jest

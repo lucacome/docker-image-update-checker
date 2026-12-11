@@ -110,6 +110,26 @@ describe('getRegistryAuth', () => {
     expect(getRegistryAuth(REGISTRY)).toEqual({username: 'helperuser', password: 'helperpass'})
   })
 
+  it('should not fall back to inline auths when a configured helper returns no credentials', () => {
+    mockConfig({auths: {[REGISTRY]: {username: 'inlineuser', password: 'oldpass'}}, credHelpers: {[REGISTRY]: 'myhelper'}})
+    // spawnSyncMock defaults to a non-zero exit in beforeEach
+    expect(getRegistryAuth(REGISTRY)).toBeUndefined()
+  })
+
+  it('should not fall back to inline auths when the configured store binary is missing', () => {
+    mockConfig({auths: {[REGISTRY]: {username: 'inlineuser', password: 'oldpass'}}, credsStore: 'badhelper'})
+    spawnSyncMock.mockReturnValue({
+      pid: 0,
+      output: [],
+      stdout: '',
+      stderr: '',
+      status: null,
+      signal: null,
+      error: Object.assign(new Error('ENOENT: no such file or directory'), {code: 'ENOENT'}),
+    })
+    expect(getRegistryAuth(REGISTRY)).toBeUndefined()
+  })
+
   it('should return undefined when the credsStore helper exits with a non-zero status', () => {
     mockConfig({credsStore: 'osxkeychain'})
     // spawnSyncMock returns spawnFailed() from beforeEach

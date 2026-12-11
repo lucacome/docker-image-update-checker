@@ -147,6 +147,16 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
     return helperAuth
   }
 
+  // Docker ignores inline `auths` when a helper/store is configured for the
+  // registry, even if the helper yields no credentials — falling back would
+  // send stale inline credentials the operator has superseded.
+  const credHelper = config?.credHelpers?.[registry]
+  const helperConfigured =
+    (typeof credHelper === 'string' && credHelper !== '') || (typeof config?.credsStore === 'string' && config.credsStore !== '')
+  if (helperConfigured) {
+    return undefined
+  }
+
   const registryAuth = config?.auths?.[registry]
   const entryAuth = authFromConfigEntry(registryAuth, registry)
   if (entryAuth) {

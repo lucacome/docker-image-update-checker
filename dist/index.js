@@ -34501,7 +34501,7 @@ async function readBodyWithLimit(response) {
         if (Buffer.byteLength(text) > MAX_BODY_BYTES) {
             throw new Error(`response body exceeds ${MAX_BODY_BYTES} bytes`);
         }
-        return text;
+        return text.replace(/^\uFEFF/, '');
     }
     const reader = body.getReader();
     const chunks = [];
@@ -34519,7 +34519,10 @@ async function readBodyWithLimit(response) {
             chunks.push(result.value);
         }
     }
-    return Buffer.concat(chunks).toString('utf8');
+    // TextDecoder (unlike Buffer.toString) strips a leading BOM, matching the
+    // behaviour of Response.text()/json() that this replaces — JSON.parse would
+    // otherwise reject BOM-prefixed bodies.
+    return new TextDecoder().decode(Buffer.concat(chunks));
 }
 /** Truncates a string to MAX_ERROR_BODY_LENGTH characters, appending a marker if truncated. */
 function truncateBody(body) {
@@ -34600,7 +34603,10 @@ async function fetchToken(url, headers, errorPrefix) {
 // newlines, or slashes to corrupt those formats). Array caps bound the per-entry
 // fetch loop in imageInfoFromManifestList against hostile or broken responses.
 const PlatformFieldSchema = string().regex(/^[A-Za-z0-9._-]{1,64}$/);
-const DigestSchema = string().regex(/^[a-z0-9]+:[a-z0-9._-]{1,128}$/i);
+// OCI digest grammar (image-spec descriptor.md): algorithm is `[a-z0-9]+`
+// groups joined by [+._-], the encoded part is [a-zA-Z0-9=_-]+ — e.g.
+// `sha256+b64u:...==`. Length-capped on the encoded part.
+const DigestSchema = string().regex(/^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]{1,128}$/);
 /**
  * A single entry inside a manifest list / OCI image index.
  * `platform` is optional per the OCI image-index spec (nested indexes, referrer manifests, etc.)
@@ -44988,6 +44994,14 @@ function getRegistryAuth(registry) {
     if (helperAuth) {
         return helperAuth;
     }
+    // Docker ignores inline `auths` when a helper/store is configured for the
+    // registry, even if the helper yields no credentials — falling back would
+    // send stale inline credentials the operator has superseded.
+    const credHelper = config?.credHelpers?.[registry];
+    const helperConfigured = (typeof credHelper === 'string' && credHelper !== '') || (typeof config?.credsStore === 'string' && config.credsStore !== '');
+    if (helperConfigured) {
+        return undefined;
+    }
     const registryAuth = config?.auths?.[registry];
     const entryAuth = authFromConfigEntry(registryAuth, registry);
     if (entryAuth) {
@@ -45194,11 +45208,17 @@ function findDiffImages(set1, set2) {
             // No exact key: try entries differing only by a missing version on either side.
             // Prefer a candidate whose layers cover the base layers — with several
             // candidates (e.g. two Windows versions) taking the first alone would make
-            // the answer depend on manifest order.
-            const candidates = [...set2.values()].filter((entry) => entry.os.toLowerCase() === obj1.os.toLowerCase() &&
+            // the answer depend on manifest order, so sort by version then digest
+            // first: any selection below is then stable regardless of registry order.
+            const candidates = [...set2.values()]
+                .filter((entry) => entry.os.toLowerCase() === obj1.os.toLowerCase() &&
                 entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
                 (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
-                (!obj1.version || !entry.version));
+                (!obj1.version || !entry.version))
+                .sort((a, b) => {
+                const byVersion = (a.version ?? '').localeCompare(b.version ?? '');
+                return byVersion !== 0 ? byVersion : a.digest.localeCompare(b.digest);
+            });
             matched =
                 obj1.layers.length === 0
                     ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])

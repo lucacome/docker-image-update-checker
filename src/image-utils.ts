@@ -23,14 +23,20 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
       // No exact key: try entries differing only by a missing version on either side.
       // Prefer a candidate whose layers cover the base layers — with several
       // candidates (e.g. two Windows versions) taking the first alone would make
-      // the answer depend on manifest order.
-      const candidates = [...set2.values()].filter(
-        (entry) =>
-          entry.os.toLowerCase() === obj1.os.toLowerCase() &&
-          entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
-          (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
-          (!obj1.version || !entry.version),
-      )
+      // the answer depend on manifest order, so sort by version then digest
+      // first: any selection below is then stable regardless of registry order.
+      const candidates = [...set2.values()]
+        .filter(
+          (entry) =>
+            entry.os.toLowerCase() === obj1.os.toLowerCase() &&
+            entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
+            (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
+            (!obj1.version || !entry.version),
+        )
+        .sort((a, b) => {
+          const byVersion = (a.version ?? '').localeCompare(b.version ?? '')
+          return byVersion !== 0 ? byVersion : a.digest.localeCompare(b.digest)
+        })
       matched =
         obj1.layers.length === 0
           ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
