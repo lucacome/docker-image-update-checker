@@ -33,6 +33,9 @@ On each commit the hook runs, in order:
   tree dirty, so `git status` must be clean apart from your intended changes.
 4. **precommit** — secret and safety scans (leak detection, private keys, large files,
   merge-conflict markers, no direct commit to branch).
+  Leak detection is betterleaks, configured by `.betterleaks.toml` and passed via
+  `BETTERLEAKS_CONFIG` in `hk.pkl` (hk passes individual files, so betterleaks'
+  own config discovery does not fire).
 
 Useful equivalents outside the hook: `mise run fmt` (`hk fix --all`) to auto-fix,
 `mise run lint` (`hk check --all`) for the read-only full check. To bypass the hook in an
@@ -219,6 +222,9 @@ Named registries are entries in the config table there — a hostname plus a `St
 - **Auto-discovery** (unknown registries / fallback): no config is passed; on first use the class
   probes `https://<hostname>/v2/`, reads the `WWW-Authenticate: Bearer realm=...,service=...`
   header, and caches the result. Returns `''` (anonymous) if no Bearer challenge is found.
+  A discovered realm is refused unless it is HTTPS and on the registry's registrable domain
+  (public-suffix-aware; exact match for IP literals), so stored credentials are never forwarded
+  to an unrelated host.
 
 ### Error Handling
 
