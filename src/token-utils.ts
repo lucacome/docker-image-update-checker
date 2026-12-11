@@ -8,6 +8,18 @@ function truncateBody(body: string): string {
   return body
 }
 
+/** Error thrown when fetching a bearer token fails; carries the HTTP status when there is one. */
+export class TokenFetchError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+    options?: {cause?: unknown},
+  ) {
+    super(message, options)
+    this.name = 'TokenFetchError'
+  }
+}
+
 /** Builds an HTTP Basic Authorization header value from a username and password. */
 export function buildBasicAuthHeader(username: string, password: string): string {
   return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
@@ -24,9 +36,9 @@ export function buildBasicAuthHeader(username: string, password: string): string
 export async function fetchToken(url: string, headers: Record<string, string>, errorPrefix: string): Promise<string> {
   let response: Response
   try {
-    response = await fetch(url, {headers})
+    response = await fetch(url, {headers, signal: AbortSignal.timeout(30_000)})
   } catch (e) {
-    throw new Error(`${errorPrefix}: network error - ${e instanceof Error ? e.message : String(e)}`, {cause: e})
+    throw new TokenFetchError(`${errorPrefix}: network error - ${e instanceof Error ? e.message : String(e)}`, undefined, {cause: e})
   }
   if (!response.ok) {
     let body = ''
@@ -36,14 +48,15 @@ export async function fetchToken(url: string, headers: Record<string, string>, e
       // ignore body read errors on error responses
     }
     const details = body ? ` - ${truncateBody(body)}` : ''
-    throw new Error(`${errorPrefix}: ${response.status} ${response.statusText}${details}`)
+    throw new TokenFetchError(`${errorPrefix}: ${response.status} ${response.statusText}${details}`, response.status)
   }
   let body: string
   try {
     body = await response.text()
   } catch (e) {
-    throw new Error(
+    throw new TokenFetchError(
       `${errorPrefix}: failed to read response body (status: ${response.status}): ${e instanceof Error ? e.message : String(e)}`,
+      response.status,
       {cause: e},
     )
   }
@@ -52,8 +65,9 @@ export async function fetchToken(url: string, headers: Record<string, string>, e
     data = JSON.parse(body) as {token?: string; access_token?: string}
   } catch (e) {
     const details = body ? ` - ${truncateBody(body)}` : ''
-    throw new Error(
+    throw new TokenFetchError(
       `${errorPrefix}: failed to parse JSON response (status: ${response.status}, content-type: ${response.headers.get('content-type')}${details}): ${e instanceof Error ? e.message : String(e)}`,
+      response.status,
       {cause: e},
     )
   }
@@ -63,7 +77,7 @@ export async function fetchToken(url: string, headers: Record<string, string>, e
   // Optional chaining guards against JSON.parse returning null or a non-object value.
   const token = typeof data?.token === 'string' && data.token.length > 0 ? data.token : data?.access_token
   if (!token || typeof token !== 'string' || token.length === 0) {
-    throw new Error(`${errorPrefix}: response did not contain a valid token`)
+    throw new TokenFetchError(`${errorPrefix}: response did not contain a valid token`, response.status)
   }
   return token
 }

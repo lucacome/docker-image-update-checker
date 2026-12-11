@@ -1,0 +1,5 @@
+title = "docker-image-update-checker betterleaks config"
+
+[[allowlists]]
+description = "Fake credential literals used in unit test fixtures"
+stopwords = ["helperpass", "storepass"]

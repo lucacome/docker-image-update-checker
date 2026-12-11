@@ -39,14 +39,16 @@ By default this action checks differences across all platforms (e.g. `linux/amd6
 | `image`      | String | Your already-published image to check for updates                                 |
 | `platforms`  | String | Platforms to check (default `all`), e.g. `linux/amd64,linux/arm64`                |
 
+Image references may also be pinned by digest (e.g. `debian@sha256:…`), matching a digest-pinned `FROM` line.
+
 ## Outputs
 
-| Name             | Type   | Description                                                                                                               |
-| ---------------- | ------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `needs-updating` | String | `true` if any platform needs updating, `false` otherwise                                                                  |
-| `needs-building` | String | `true` if the image does not exist and must be built for the first time, `false` otherwise                                |
-| `diff-images`    | String | Comma-separated list of platforms that need updating, e.g. `linux/amd64,linux/arm64`                                      |
-| `diff-json`      | String | JSON array of objects — one per platform — each with `os`, `architecture`, `variant`, `digest`, and `layers` fields       |
+| Name             | Type   | Description                                                                                                                    |
+| ---------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `needs-updating` | String | `true` if any platform needs updating, `false` otherwise                                                                       |
+| `needs-building` | String | `true` if the image does not exist and must be built for the first time, `false` otherwise                                     |
+| `diff-images`    | String | Comma-separated list of platforms that need updating, e.g. `linux/amd64,linux/arm64`                                           |
+| `diff-json`      | String | JSON array of objects — one per platform — each with `os`, `architecture`, `variant`, `version`, `digest`, and `layers` fields |
 
 ## Runners
 
@@ -192,6 +194,10 @@ jobs:
 `needs-updating` is `true` whenever a build is needed — including when an `image` does not exist.
 
 `needs-building` is `true` **only** when the `image` does not exist yet, so use it for steps that should run exclusively then.
+
+> [!NOTE]
+>
+> Some registries (e.g. GHCR) return the same 403 token error for a missing image and for a private image without access, so without credentials the action fails instead of setting `needs-building`. Log in (see [Authentication](#authentication)) before checking a first-build image there.
 
 ```yaml
 name: Check and build docker image

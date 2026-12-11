@@ -1,51 +1,85 @@
 import * as core from '@actions/core'
 import {ContainerRegistry, NotFoundError} from './registry.js'
-import {DockerHub} from './docker-hub.js'
-import {GitHubContainerRegistry} from './github.js'
-import {GoogleContainerRegistry} from './gcr.js'
-import {QuayRegistry} from './quay.js'
-import {AzureContainerRegistry} from './acr.js'
-import {GoogleArtifactRegistry} from './gar.js'
-import {ECRPublicRegistry, ECRPrivateRegistry} from './ecr.js'
-import {GitLabContainerRegistry} from './gitlab.js'
-import {DigitalOceanContainerRegistry} from './digitalocean.js'
-import {OracleContainerRegistry} from './ocir.js'
-import {GenericRegistry} from './generic-registry.js'
+import {GenericRegistry, StaticBearerConfig} from './generic-registry.js'
 import {getDiffs, parseImageInput} from './image-utils.js'
-import {Util} from '@docker/actions-toolkit/lib/util.js'
 
 /**
  * Returns the appropriate {@link ContainerRegistry} instance for the given registry hostname.
  * Falls back to {@link GenericRegistry} (Bearer auto-discovery) for unknown registries.
  */
-export function getRegistryInstance(registry: string): ContainerRegistry {
-  const r = registry.toLowerCase()
-
-  // Pattern-based checks before the switch so they take priority over the generic fallback
-  if (r.endsWith('.azurecr.io')) return new AzureContainerRegistry(r)
-  if (r.endsWith('.pkg.dev')) return new GoogleArtifactRegistry(r)
-  if (r === 'gcr.io' || r.endsWith('.gcr.io')) return new GoogleContainerRegistry(r)
-  if (r.endsWith('.amazonaws.com') && r.includes('.dkr.ecr.')) return new ECRPrivateRegistry(r)
-  if (r.endsWith('.ocir.io')) return new OracleContainerRegistry(r)
+function namedRegistryConfig(r: string): {hostname: string; config: StaticBearerConfig} | undefined {
+  // Pattern-based checks first so they take priority over the generic fallback.
+  // `credentialKey` defaults to the hostname, so it is only set where it differs (Docker Hub).
+  if (r.endsWith('.azurecr.io')) {
+    return {hostname: r, config: {realm: `https://${r}/oauth2/token`, service: r, name: 'Azure Container Registry'}}
+  }
+  if (r.endsWith('.pkg.dev')) {
+    return {hostname: r, config: {realm: `https://${r}/v2/token`, service: r, name: 'Google Artifact Registry'}}
+  }
+  if (r === 'gcr.io' || r.endsWith('.gcr.io')) {
+    return {hostname: r, config: {realm: `https://${r}/v2/token`, service: r, name: 'Google Container Registry'}}
+  }
+  if (r.endsWith('.amazonaws.com') && r.includes('.dkr.ecr.')) {
+    return {hostname: r, config: {realm: `https://${r}/`, service: 'ecr.amazonaws.com', name: 'Amazon ECR'}}
+  }
+  if (r.endsWith('.ocir.io')) {
+    return {hostname: r, config: {realm: `https://${r}/20180419/docker/token`, service: r, name: 'Oracle Cloud Infrastructure Registry'}}
+  }
 
   switch (r) {
     case 'docker.io':
     case 'index.docker.io':
     case 'registry-1.docker.io':
-      return new DockerHub()
+      return {
+        hostname: 'registry-1.docker.io',
+        config: {
+          realm: 'https://auth.docker.io/token',
+          service: 'registry.docker.io',
+          credentialKey: 'https://index.docker.io/v1/',
+          name: 'Docker Hub',
+        },
+      }
     case 'ghcr.io':
-      return new GitHubContainerRegistry()
+      return {hostname: r, config: {realm: 'https://ghcr.io/token', name: 'GitHub Container Registry'}}
     case 'quay.io':
-      return new QuayRegistry()
+      return {hostname: r, config: {realm: 'https://quay.io/v2/auth', service: 'quay.io', name: 'Quay'}}
     case 'public.ecr.aws':
-      return new ECRPublicRegistry()
+      return {hostname: r, config: {realm: 'https://public.ecr.aws/token/', service: 'public.ecr.aws', name: 'Amazon ECR Public'}}
     case 'registry.gitlab.com':
-      return new GitLabContainerRegistry()
+      return {hostname: r, config: {realm: 'https://gitlab.com/jwt/auth', service: 'container_registry', name: 'GitLab Container Registry'}}
     case 'registry.digitalocean.com':
-      return new DigitalOceanContainerRegistry()
+      return {
+        hostname: r,
+        config: {
+          realm: 'https://api.digitalocean.com/v2/registry/auth',
+          service: 'registry.digitalocean.com',
+          name: 'DigitalOcean Container Registry',
+        },
+      }
     default:
-      return new GenericRegistry(r)
+      return undefined
   }
+}
+
+export function getRegistryInstance(registry: string): ContainerRegistry {
+  const r = registry.toLowerCase()
+  const named = namedRegistryConfig(r)
+  if (named) {
+    return new GenericRegistry(named.hostname, named.config)
+  }
+  return new GenericRegistry(r)
+}
+
+/** Reads a comma- or newline-separated action input as a trimmed list. */
+function getInputList(name: string): string[] {
+  const input = core.getInput(name, {trimWhitespace: true})
+  if (!input) {
+    return []
+  }
+  return input
+    .split(/[,\n]/)
+    .map((item) => item.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
 }
 
 /**
@@ -56,7 +90,7 @@ export async function run(): Promise<void> {
   try {
     const baseInput = core.getInput('base-image')
     const imageInput = core.getInput('image')
-    const platformsInput = Util.getInputList('platforms')
+    const platformsInput = getInputList('platforms')
 
     core.startGroup('Inputs')
     core.info(`Base image: ${baseInput}`)
@@ -68,7 +102,8 @@ export async function run(): Promise<void> {
     const image = parseImageInput(imageInput)
 
     const registryBase = getRegistryInstance(base.registry)
-    const registryImage = getRegistryInstance(image.registry)
+    // Reuse one client (one discovery probe, one credential lookup) when both images share a registry.
+    const registryImage = image.registry === base.registry ? registryBase : getRegistryInstance(image.registry)
 
     const image1 = await registryBase.getImageInfo({
       repository: base.image,
@@ -99,7 +134,16 @@ export async function run(): Promise<void> {
 
     const diffPlatforms: string[] = []
     diffs.forEach((diff) => {
-      const str = `${diff.os}/${diff.architecture}${diff.variant ? `/${diff.variant}` : ''}`
+      // Windows platform strings put the version before the variant (`windows/arm64/10.0.20348/v8`),
+      // matching how getDiffs parses them back. A versionless windows/arm64 diff omits the
+      // default v8 variant — the parser supplies it back, and emitting it would be read as a version.
+      const isWindows = diff.os.toLowerCase() === 'windows'
+      const omitDefaultV8 = isWindows && !diff.version && diff.architecture.toLowerCase() === 'arm64' && diff.variant === 'v8'
+      const tail = isWindows ? [diff.version, omitDefaultV8 ? undefined : diff.variant] : [diff.variant, diff.version]
+      const str = `${diff.os}/${diff.architecture}${tail
+        .filter(Boolean)
+        .map((part) => `/${part}`)
+        .join('')}`
       core.info(`- ${str}`)
       diffPlatforms.push(str)
     })

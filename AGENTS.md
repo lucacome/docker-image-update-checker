@@ -33,6 +33,9 @@ On each commit the hook runs, in order:
   tree dirty, so `git status` must be clean apart from your intended changes.
 4. **precommit** — secret and safety scans (leak detection, private keys, large files,
   merge-conflict markers, no direct commit to branch).
+  Leak detection is betterleaks, configured by `.betterleaks.toml` and passed via
+  `BETTERLEAKS_CONFIG` in `hk.pkl` (hk passes individual files, so betterleaks'
+  own config discovery does not fire).
 
 Useful equivalents outside the hook: `mise run fmt` (`hk fix --all`) to auto-fix,
 `mise run lint` (`hk check --all`) for the read-only full check. To bypass the hook in an
@@ -90,18 +93,8 @@ one or more platforms and supports a wide range of container registries.
 src/index.ts              → thin entrypoint, calls run()
 src/main.ts               → action logic, input parsing, output setting, registry routing
 src/registry.ts           → abstract ContainerRegistry base class + shared types
-src/generic-registry.ts   → GenericRegistry: unified Bearer base (static config or auto-discovery)
-src/docker-hub.ts         → DockerHub (extends GenericRegistry)
-src/github.ts             → GitHubContainerRegistry (extends GenericRegistry)
-src/gitlab.ts             → GitLabContainerRegistry (extends GenericRegistry; registry.gitlab.com)
-src/gcr.ts                → GoogleContainerRegistry (extends GenericRegistry; gcr.io + *.gcr.io)
-src/quay.ts               → QuayRegistry (extends GenericRegistry)
-src/acr.ts                → AzureContainerRegistry (extends GenericRegistry; *.azurecr.io)
-src/gar.ts                → GoogleArtifactRegistry (extends GenericRegistry; *.pkg.dev)
-src/ecr.ts                → ECRPublicRegistry + ECRPrivateRegistry (extends GenericRegistry)
-src/digitalocean.ts       → DigitalOceanContainerRegistry (extends GenericRegistry; registry.digitalocean.com)
-src/ocir.ts               → OracleContainerRegistry (extends GenericRegistry; *.ocir.io)
-src/auth.ts               → Docker credential resolution
+src/generic-registry.ts   → GenericRegistry for all registries (named-registry configs live in main.ts)
+src/auth.ts               → Docker credential resolution (reads ~/.docker/config.json directly)
 src/image-utils.ts        → image string parsing and layer diff logic
 src/token-utils.ts        → HTTP token fetch helpers
 ```
@@ -114,10 +107,10 @@ src/token-utils.ts        → HTTP token fetch helpers
 
 ```bash
 yarn test                                        # run all tests
-yarn test -- --testPathPattern=token-utils       # run a single test file by name
-yarn test -- --testPathPattern=image-utils       # another single file
-yarn test -- -t "should return diff images"      # run tests matching a name pattern
-yarn test -- --testPathPattern=docker-hub -t "getToken"  # file + name filter combined
+yarn test --testPathPatterns=token-utils       # run a single test file by name
+yarn test --testPathPatterns=image-utils       # another single file
+yarn test -t "should return diff images"       # run tests matching a name pattern
+yarn test --testPathPatterns=generic-registry -t "getToken"  # file + name filter combined
 ```
 
 ### Lint / Format
@@ -176,15 +169,15 @@ yarn all             # format + test + build in sequence
 - **Always use `.js` extension** in local import paths, even when the source file is `.ts`:
 
   ```ts
-  import {DockerHub} from './docker-hub.js'   // correct
-  import {DockerHub} from './docker-hub'       // wrong — breaks NodeNext resolution
+  import {GenericRegistry} from './generic-registry.js'   // correct
+  import {GenericRegistry} from './generic-registry'       // wrong — breaks NodeNext resolution
   ```
 
 - Third-party imports before local imports (no blank line separator enforced, but keep them grouped)
 
 ### Naming Conventions
 
-- **Files:** kebab-case (`docker-hub.ts`, `image-utils.ts`, `token-utils.ts`)
+- **Files:** kebab-case (`generic-registry.ts`, `image-utils.ts`, `token-utils.ts`)
 - **Classes / Interfaces / Types:** PascalCase (`ContainerRegistry`, `ImageInfo`, `DockerAuth`)
 - **Functions / variables:** camelCase (`getImageInfo`, `parseImageInput`, `diffImages`)
 - **Constants at module level:** camelCase (no `SCREAMING_SNAKE` convention used)
@@ -203,27 +196,20 @@ yarn all             # format + test + build in sequence
 
 ### Registry Implementations
 
-All registry clients extend `GenericRegistry` from `src/generic-registry.ts` and pass a
-`StaticBearerConfig` with the known token endpoint:
+Every registry client is a `GenericRegistry` built by `getRegistryInstance()` in `src/main.ts`.
+Named registries are entries in the config table there — a hostname plus a `StaticBearerConfig`
+(token realm, optional service, optional credentialKey, log name). There are no per-registry subclasses:
 
 ```ts
-export class MyRegistry extends GenericRegistry {
-  constructor() {
-    super('myregistry.example.com', {
-      realm: 'https://myregistry.example.com/token', // token endpoint URL
-      service: 'myregistry.example.com',             // optional service param
-      credentialKey: 'myregistry.example.com',       // Docker config key; defaults to hostname
-      name: 'My Registry',                           // log label; defaults to hostname
-    })
-  }
-}
+{hostname: r, config: {realm: `https://${r}/v2/token`, service: r, name: 'My Registry'}}
 ```
 
 - `getImageInfo()` is implemented on the base class; do not override it
 - `getToken()` and `getCredentials()` are implemented by `GenericRegistry`; do not override them
-- Wire new registries into `getRegistryInstance()` in `src/main.ts`:
+- Add new registries to the table in `namedRegistryConfig()` in `src/main.ts`:
   - Exact hostnames → add a `case` to the `switch`
   - Pattern-matched hostnames (e.g. `*.example.com`) → add an `if` before the `switch`
+  - `credentialKey` defaults to the hostname (Docker Hub is the exception)
   - Truly unknown registries are handled automatically by the `GenericRegistry` fallback
     (auto-discovers the token endpoint from the `WWW-Authenticate` header on `/v2/`)
 
@@ -236,6 +222,9 @@ export class MyRegistry extends GenericRegistry {
 - **Auto-discovery** (unknown registries / fallback): no config is passed; on first use the class
   probes `https://<hostname>/v2/`, reads the `WWW-Authenticate: Bearer realm=...,service=...`
   header, and caches the result. Returns `''` (anonymous) if no Bearer challenge is found.
+  A discovered realm is refused unless it is HTTPS and on the registry's registrable domain
+  (public-suffix-aware; exact match for IP literals), so stored credentials are never forwarded
+  to an unrelated host.
 
 ### Error Handling
 
@@ -245,6 +234,11 @@ export class MyRegistry extends GenericRegistry {
   `ZodError` into a plain `Error` with URL context); follow that pattern for any new response parsing
 - `fetchToken` in `token-utils.ts` produces structured error messages with an `errorPrefix`
   for caller context; follow the same pattern in new token implementations
+- Token failures throw `TokenFetchError` carrying the HTTP `status` (a 403 stays an error: some
+  registries, e.g. GHCR, return it for both missing and private repos, indistinguishably).
+  Manifest and token fetches carry a 30s `AbortSignal.timeout`; the `/v2/` discovery probe and
+  the credential-helper spawn in `auth.ts` use 10s, and a missing/hung helper falls back to
+  anonymous instead of failing
 - Never swallow errors silently; rethrow or log with `core.warning()` / `core.error()`
 
 ### Logging
@@ -269,13 +263,11 @@ Real end-to-end testing runs exclusively in `.github/workflows/test-workflow.yml
 
 ```bash
 __tests__/
-  <registry>.test.ts         ← one test per registry in src/ (e.g. docker-hub.test.ts, gcr.test.ts;
-                              artifact-registry.test.ts covers gar.ts); global.fetch + @actions/core mocked
+  main.test.ts                 ← parameterized registry routing/token-URL table + run() tests; global.fetch + @actions/core mocked
+  generic-registry.test.ts     ← static config + auto-discovery modes and the shared getImageInfo flows
   image-utils.test.ts          ← pure unit tests, no network, no mocking needed
   token-utils.test.ts          ← unit tests, global.fetch mocked via jest.fn() (own local mockResponse helper)
-  generic-registry.test.ts     ← unit tests for static config + auto-discovery modes
-  main.test.ts                 ← unit tests for getRegistryInstance routing + run(), global.fetch + @actions/core mocked
-  auth.test.ts                 ← unit tests for getRegistryAuth, child_process + Docker config mocked
+  auth.test.ts                 ← unit tests for getRegistryAuth; child_process mocked, Docker config via a temp DOCKER_CONFIG dir
   registry-test-utils.ts       ← shared mockResponse() factory (not a test file)
 
 __mocks__/
@@ -290,9 +282,8 @@ Import `jest` from `@jest/globals` inside the mock file (required for ESM mode).
 
 ### Mocking `getCredentials()` and calling `getToken()` in registry tests
 
-`getToken()` and `getCredentials()` are both `protected` on `GenericRegistry` and its
-subclasses. They are plain prototype methods at runtime, so they can be accessed
-in tests via a type cast:
+`getToken()` and `getCredentials()` are both `protected` on `GenericRegistry`.
+They are plain prototype methods at runtime, so they can be accessed in tests via a type cast:
 
 ```ts
 // spy on getCredentials to prevent real Docker credential store access
@@ -333,18 +324,19 @@ because `fetchToken` needs control over `ok`/`status`/`statusText`, not just the
 
 ### Fetch call sequence for registry tests
 
-**Static-config registries (DockerHub, GHCR, etc.) — manifest list path:**
+**Named (static-config) registries — manifest list path:**
 
 1. Token fetch
-2. Manifest list fetch (content-type: `…manifest.list.v2+json` or `…oci.image.index.v1+json`)
-3. One `getLayers` fetch per non-unknown platform
+2. Manifest list fetch (content-type: `…manifest.list.v2+json` or `…oci.image.index.v1+json`;
+  a missing or parameterised content-type falls back to sniffing the body shape)
+3. One `getLayers` fetch per non-unknown platform (fetched in parallel batches of 4)
 
-**Static-config registries — single manifest path:**
+**Named registries — single manifest path:**
 
 1. Token fetch
 2. Single manifest fetch (content-type: `…manifest.v2+json` or `…oci.image.manifest.v1+json`)
-3. Blob config fetch (resolves architecture/os/variant)
-4. `getLayers` fetch (fetches manifest by `docker-content-digest`)
+3. Blob config fetch (resolves architecture/os/variant/os.version); layers come from step 2's
+  response — there is no second manifest fetch
 
 **`GenericRegistry` in auto-discovery mode — prepend one extra call:**
 

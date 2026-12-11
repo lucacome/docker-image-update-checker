@@ -20,6 +20,7 @@ const ManifestEntrySchema = z.object({
       architecture: z.string(),
       os: z.string(),
       variant: z.string().optional(),
+      'os.version': z.string().optional(),
     })
     .optional(),
 })
@@ -34,6 +35,7 @@ const SingleManifestSchema = z.object({
   config: z.object({
     digest: z.string(),
   }),
+  layers: z.array(z.object({digest: z.string()})).optional(),
 })
 
 /** Blob config (image config JSON) — only the fields we need. */
@@ -41,6 +43,7 @@ const BlobConfigSchema = z.object({
   architecture: z.string(),
   os: z.string(),
   variant: z.string().optional(),
+  'os.version': z.string().optional(),
 })
 
 /** Manifest returned by a per-digest fetch — only the layers array. */
@@ -66,15 +69,62 @@ export interface ImageInfo {
   os: string
   architecture: string
   variant?: string
+  /** Windows OS version (`os.version` in the manifest), e.g. `10.0.20348`. */
+  version?: string
   digest: string
   layers: string[]
 }
 
 export type ImageMap = Map<string, ImageInfo>
 
-/** Generates a stable map key for an {@link ImageInfo} from its os, architecture, and variant. */
+/** Generates a stable map key for an {@link ImageInfo} from its os, architecture, variant, and version. */
 function generateKey(obj: ImageInfo): string {
-  return [obj.os, obj.architecture, obj.variant || ''].join('|')
+  return [obj.os.toLowerCase(), obj.architecture.toLowerCase(), (obj.variant || '').toLowerCase(), obj.version || ''].join('|')
+}
+
+/** Encodes one URL path segment; keeps ':' (legal in a segment and required in digests). */
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(/%3A/gi, ':')
+}
+
+/** Encodes a repository path segment by segment, preserving the '/' separators. */
+function encodeRepository(repository: string): string {
+  return repository.split('/').map(encodeSegment).join('/')
+}
+
+/** A manifest-list entry with a usable platform, before its layers are fetched. */
+interface ManifestListEntry {
+  digest: string
+  architecture: string
+  os: string
+  variant?: string
+  version?: string
+}
+
+/** Determines list-vs-single kind from the content-type, falling back to the body shape. */
+function manifestKind(contentType: string | undefined, data: unknown): 'list' | 'single' | undefined {
+  const ct = contentType?.toLowerCase()
+  if (
+    ct?.startsWith('application/vnd.docker.distribution.manifest.list.v2+json') ||
+    ct?.startsWith('application/vnd.oci.image.index.v1+json')
+  ) {
+    return 'list'
+  }
+  if (
+    ct?.startsWith('application/vnd.docker.distribution.manifest.v2+json') ||
+    ct?.startsWith('application/vnd.oci.image.manifest.v1+json')
+  ) {
+    return 'single'
+  }
+  return bodyKind(data)
+}
+
+/** Guesses list-vs-single manifest kind from the body shape, for registries with a missing/odd content-type. */
+function bodyKind(data: unknown): 'list' | 'single' | undefined {
+  if (typeof data !== 'object' || data === null) return undefined
+  if ('manifests' in data) return 'list'
+  if ('config' in data || 'layers' in data) return 'single'
+  return undefined
 }
 
 /**
@@ -94,8 +144,8 @@ function parseOrThrow<T>(schema: z.ZodType<T>, data: unknown, url: string): T {
 
 /** Thrown when a registry responds with HTTP 404 (image or tag not found). */
 export class NotFoundError extends Error {
-  constructor(url: string) {
-    super(`Image not found: ${url} (status: 404)`)
+  constructor(url: string, status = 404) {
+    super(`Image not found: ${url} (status: ${status})`)
     this.name = 'NotFoundError'
   }
 }
@@ -116,7 +166,7 @@ export abstract class ContainerRegistry {
    * Fetches the layer digests for the manifest identified by `digest`.
    */
   protected async getLayers(digest: string, repo: string, token: string): Promise<string[]> {
-    const url = `https://${this.baseUrl}${repo}/manifests/${digest}`
+    const url = `https://${this.baseUrl}${encodeRepository(repo)}/manifests/${encodeSegment(digest)}`
     const headers = {
       Accept: 'application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json',
       ...(token ? {Authorization: `Bearer ${token}`} : {}),
@@ -139,7 +189,7 @@ export abstract class ContainerRegistry {
   protected async fetch(url: string, headers?: Record<string, string>, throwNotFound = false): Promise<FetchResult> {
     let response: Response
     try {
-      response = await globalThis.fetch(url, {headers})
+      response = await globalThis.fetch(url, {headers, signal: AbortSignal.timeout(30_000)})
     } catch (e) {
       throw new Error(`Failed to fetch ${url}: ${e instanceof Error ? e.message : String(e)}`, {cause: e})
     }
@@ -182,7 +232,7 @@ export abstract class ContainerRegistry {
   async getImageInfo(image: Image): Promise<ImageMap> {
     core.debug(`Fetching token for repository: ${image.repository}`)
     const token = await this.getToken(image.repository)
-    const url = `https://${this.baseUrl}${image.repository}/manifests/${image.tag}`
+    const url = `https://${this.baseUrl}${encodeRepository(image.repository)}/manifests/${encodeSegment(image.tag)}`
     const headers = {
       Accept:
         'application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json',
@@ -192,71 +242,103 @@ export abstract class ContainerRegistry {
     core.debug(`Fetching manifest for image: ${image.repository}:${image.tag}`)
     const fetchResult = await this.fetch(url, headers, true)
     const contentType = fetchResult.headers['content-type']
-    const dockerContentDigest = fetchResult.headers['docker-content-digest']
 
     core.debug(`Content type: ${contentType}`)
-    core.debug(`Docker content digest: ${dockerContentDigest}`)
+    core.debug(`Docker content digest: ${fetchResult.headers['docker-content-digest']}`)
 
-    if (
-      contentType === 'application/vnd.docker.distribution.manifest.list.v2+json' ||
-      contentType === 'application/vnd.oci.image.index.v1+json'
-    ) {
-      core.debug(`Processing manifest list for image: ${image.repository}:${image.tag}`)
-      const manifestList: ManifestList = parseOrThrow(ManifestListSchema, fetchResult.data, url)
-
-      const imagesInfo = new Map<string, ImageInfo>()
-      core.debug(`Initial imagesInfo: ${JSON.stringify(Array.from(imagesInfo.values()), null, 2)}`)
-      for (const manifest of manifestList.manifests) {
-        core.debug(`Processing manifest: ${JSON.stringify(manifest, null, 2)}`)
-        // Skip entries with no platform (e.g. nested index entries) or unknown platform (e.g. BuildKit attestations)
-        if (!manifest.platform || manifest.platform.architecture === 'unknown') {
-          continue
-        }
-        const imageInfo = {
-          architecture: manifest.platform.architecture,
-          digest: manifest.digest,
-          os: manifest.platform.os,
-          variant: manifest.platform.variant ? manifest.platform.variant : manifest.platform.architecture === 'arm64' ? 'v8' : undefined,
-          layers: await this.getLayers(manifest.digest, image.repository, token),
-        }
-        core.debug(`Generated imageInfo: ${JSON.stringify(imageInfo, null, 2)}`)
-        imagesInfo.set(generateKey(imageInfo), imageInfo)
-      }
-      core.debug(`Found ${imagesInfo.size} images in manifest list for ${image.repository}:${image.tag}`)
-      core.debug(`Images: ${JSON.stringify(Array.from(imagesInfo.values()), null, 2)}`)
-      return imagesInfo
-    } else if (
-      contentType === 'application/vnd.docker.distribution.manifest.v2+json' ||
-      contentType === 'application/vnd.oci.image.manifest.v1+json'
-    ) {
-      core.debug(`Processing single manifest for image: ${image.repository}:${image.tag}`)
-      if (!dockerContentDigest) {
-        throw new Error(`Missing docker-content-digest header for ${image.repository}:${image.tag}`)
-      }
-      const singleManifest: SingleManifest = parseOrThrow(SingleManifestSchema, fetchResult.data, url)
-      const blobUrl = `https://${this.baseUrl}${image.repository}/blobs/${singleManifest.config.digest}`
-      const blobHeaders = {
-        Accept: 'application/vnd.docker.container.image.v1+json,application/vnd.oci.image.config.v1+json',
-        ...(token ? {Authorization: `Bearer ${token}`} : {}),
-      }
-      const blobFetchResult = await this.fetch(blobUrl, blobHeaders)
-      const blobConfig: BlobConfig = parseOrThrow(BlobConfigSchema, blobFetchResult.data, blobUrl)
-
-      const {architecture, os, variant} = blobConfig
-      core.debug(`Manifest for ${image.repository}:${image.tag}: ${JSON.stringify({architecture, os, variant}, null, 2)}`)
-
-      const imageInfo = {
-        architecture,
-        digest: dockerContentDigest,
-        os,
-        variant: variant ? variant : architecture === 'arm64' ? 'v8' : undefined,
-        layers: await this.getLayers(dockerContentDigest, image.repository, token),
-      }
-      core.debug(`Found image for ${image.repository}:${image.tag}: ${JSON.stringify(imageInfo)}`)
-
-      return new Map([[generateKey(imageInfo), imageInfo]])
-    } else {
-      throw new Error(`Unsupported content type: ${contentType}`)
+    const kind = manifestKind(contentType, fetchResult.data)
+    if (kind === 'list') {
+      return this.imageInfoFromManifestList(fetchResult.data, url, image, token)
     }
+    if (kind === 'single') {
+      return this.imageInfoFromSingleManifest(fetchResult.data, url, image, token, fetchResult.headers['docker-content-digest'])
+    }
+    throw new Error(`Unsupported content type: ${contentType}`)
+  }
+
+  private async imageInfoFromManifestList(data: unknown, url: string, image: Image, token: string): Promise<ImageMap> {
+    core.debug(`Processing manifest list for image: ${image.repository}:${image.tag}`)
+    const manifestList: ManifestList = parseOrThrow(ManifestListSchema, data, url)
+
+    // Skip entries with no platform (e.g. nested index entries) or unknown platform (e.g. BuildKit attestations)
+    const usable: ManifestListEntry[] = []
+    for (const manifest of manifestList.manifests) {
+      core.debug(`Processing manifest: ${JSON.stringify(manifest, null, 2)}`)
+      const platform = manifest.platform
+      if (!platform || platform.architecture === 'unknown') {
+        continue
+      }
+      usable.push({
+        digest: manifest.digest,
+        architecture: platform.architecture,
+        os: platform.os,
+        variant: platform.variant,
+        version: platform['os.version'],
+      })
+    }
+    if (usable.length === 0) {
+      throw new Error(`No usable platforms in manifest list for ${image.repository}:${image.tag} from ${url}`)
+    }
+
+    const fetchEntry = async (entry: ManifestListEntry): Promise<ImageInfo> => ({
+      architecture: entry.architecture,
+      digest: entry.digest,
+      os: entry.os,
+      variant: entry.variant ? entry.variant : entry.architecture.toLowerCase() === 'arm64' ? 'v8' : undefined,
+      version: entry.version,
+      layers: await this.getLayers(entry.digest, image.repository, token),
+    })
+    // Fetch in small parallel batches: faster than sequential, gentler on rate limits.
+    const entries: ImageInfo[] = []
+    for (let i = 0; i < usable.length; i += 4) {
+      entries.push(...(await Promise.all(usable.slice(i, i + 4).map(fetchEntry))))
+    }
+
+    const imagesInfo = new Map<string, ImageInfo>()
+    for (const imageInfo of entries) {
+      core.debug(`Generated imageInfo: ${JSON.stringify(imageInfo, null, 2)}`)
+      imagesInfo.set(generateKey(imageInfo), imageInfo)
+    }
+    core.debug(`Found ${imagesInfo.size} images in manifest list for ${image.repository}:${image.tag}`)
+    core.debug(`Images: ${JSON.stringify(Array.from(imagesInfo.values()), null, 2)}`)
+    return imagesInfo
+  }
+
+  private async imageInfoFromSingleManifest(
+    data: unknown,
+    url: string,
+    image: Image,
+    token: string,
+    dockerContentDigest: string | undefined,
+  ): Promise<ImageMap> {
+    core.debug(`Processing single manifest for image: ${image.repository}:${image.tag}`)
+    if (!dockerContentDigest) {
+      throw new Error(`Missing docker-content-digest header for ${image.repository}:${image.tag}`)
+    }
+    const singleManifest: SingleManifest = parseOrThrow(SingleManifestSchema, data, url)
+    const blobUrl = `https://${this.baseUrl}${encodeRepository(image.repository)}/blobs/${encodeSegment(singleManifest.config.digest)}`
+    const blobHeaders = {
+      Accept: 'application/vnd.docker.container.image.v1+json,application/vnd.oci.image.config.v1+json',
+      ...(token ? {Authorization: `Bearer ${token}`} : {}),
+    }
+    const blobFetchResult = await this.fetch(blobUrl, blobHeaders)
+    const blobConfig: BlobConfig = parseOrThrow(BlobConfigSchema, blobFetchResult.data, blobUrl)
+
+    const {architecture, os, variant} = blobConfig
+    const version = blobConfig['os.version']
+    core.debug(`Manifest for ${image.repository}:${image.tag}: ${JSON.stringify({architecture, os, variant}, null, 2)}`)
+
+    const imageInfo: ImageInfo = {
+      architecture,
+      digest: dockerContentDigest,
+      os,
+      variant: variant ? variant : architecture.toLowerCase() === 'arm64' ? 'v8' : undefined,
+      version,
+      // Layers are already in the manifest fetched above — no second fetch needed.
+      layers: (singleManifest.layers ?? []).map((layer) => layer.digest),
+    }
+    core.debug(`Found image for ${image.repository}:${image.tag}: ${JSON.stringify(imageInfo)}`)
+
+    return new Map([[generateKey(imageInfo), imageInfo]])
   }
 }
