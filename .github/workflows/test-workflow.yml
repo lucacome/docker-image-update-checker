@@ -1113,3 +1113,63 @@ jobs:
           if [[ "$count" != "1" ]]; then
             exit 1
           fi
+
+  #####################################
+  # Generic discovery (registry.k8s.io is not a named registry)
+  # and MCR Windows (open registry, single-manifest windows image) tests
+
+  registry-k8s-discovery-up-to-date:
+    name: registry.k8s.io discovery — up to date
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test Action
+        id: test
+        uses: $/
+        with:
+          base-image: registry.k8s.io/pause:3.10
+          image: registry.k8s.io/pause:3.10
+          platforms: linux/amd64
+
+      - name: Get Test Output (needs-updating=${{ steps.test.outputs.needs-updating }})
+        run: |
+          echo "Images: ${{ steps.test.outputs.diff-images }}"
+
+      - name: Check value
+        run: |
+          if [[ "${{ steps.test.outputs.needs-updating }}" != "false" ]]; then
+            exit 1
+          fi
+
+  mcr-windows-up-to-date:
+    name: MCR Windows image — up to date
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test Action
+        id: test
+        uses: $/
+        with:
+          base-image: mcr.microsoft.com/dotnet/runtime:8.0-windowsservercore-ltsc2022
+          image: mcr.microsoft.com/dotnet/runtime:8.0-windowsservercore-ltsc2022
+          platforms: windows/amd64
+
+      - name: Get Test Output (needs-updating=${{ steps.test.outputs.needs-updating }})
+        run: |
+          echo "Images: ${{ steps.test.outputs.diff-images }}"
+
+      - name: Check value
+        run: |
+          if [[ "${{ steps.test.outputs.needs-updating }}" != "false" ]]; then
+            exit 1
+          fi
