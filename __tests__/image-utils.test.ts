@@ -79,6 +79,22 @@ describe('findDiffImages', () => {
     ])
   })
 
+  it('should not depend on candidate order when several versioned entries could match a versionless base', () => {
+    const base: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd1', layers: ['l1']}]])
+    const covering: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd2', layers: ['l1', 'l2']}
+    const outdated: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd3', layers: ['old']}
+    const coveringFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.17763', covering],
+      ['windows|amd64||10.0.20348', outdated],
+    ])
+    const outdatedFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', outdated],
+      ['windows|amd64||10.0.17763', covering],
+    ])
+    expect(findDiffImages(base, coveringFirst)).toEqual([])
+    expect(findDiffImages(base, outdatedFirst)).toEqual([])
+  })
+
   it('should not match platforms with different versions on both sides', () => {
     const set1: ImageMap = new Map([
       ['windows|amd64||10.0.17763', {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd1', layers: ['l1']}],
@@ -271,6 +287,14 @@ describe('parseImageInput', () => {
     expect(() => parseImageInput('nginx:')).toThrow('Invalid image reference')
     expect(() => parseImageInput('@sha256:abc')).toThrow('Invalid image reference')
     expect(() => parseImageInput('user/app@')).toThrow('Invalid image reference')
+  })
+
+  it('should throw on dot-segment references and tags', () => {
+    expect(() => parseImageInput('user/../app')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/./app')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('reg.example.com/../../admin')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/app:..')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/app@..')).toThrow('Invalid image reference')
   })
 
   it('should parse three-component Docker Hub image as org/repo/subimage on docker.io', () => {

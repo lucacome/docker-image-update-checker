@@ -1,6 +1,7 @@
 import * as core from '@actions/core'
 import {z} from 'zod'
 import {DockerAuth} from './auth.js'
+import {readBodyWithLimit} from './token-utils.js'
 
 export interface Image {
   repository: string
@@ -9,46 +10,59 @@ export interface Image {
 
 // ─── OCI / Docker registry response schemas ───────────────────────────────────
 
+// Registry-controlled strings are logged and emitted in the diff-images/diff-json
+// outputs, so restrict them to plain token characters (no commas, whitespace,
+// newlines, or slashes to corrupt those formats). Array caps bound the per-entry
+// fetch loop in imageInfoFromManifestList against hostile or broken responses.
+const PlatformFieldSchema = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)
+const DigestSchema = z.string().regex(/^[a-z0-9]+:[a-z0-9._-]{1,128}$/i)
+
 /**
  * A single entry inside a manifest list / OCI image index.
  * `platform` is optional per the OCI image-index spec (nested indexes, referrer manifests, etc.)
  */
 const ManifestEntrySchema = z.object({
-  digest: z.string(),
+  digest: DigestSchema,
   platform: z
     .object({
-      architecture: z.string(),
-      os: z.string(),
-      variant: z.string().optional(),
-      'os.version': z.string().optional(),
+      architecture: PlatformFieldSchema,
+      os: PlatformFieldSchema,
+      variant: PlatformFieldSchema.optional(),
+      'os.version': PlatformFieldSchema.optional(),
     })
     .optional(),
 })
 
 /** Docker manifest list (schema v2) or OCI image index. */
 const ManifestListSchema = z.object({
-  manifests: z.array(ManifestEntrySchema),
+  manifests: z.array(ManifestEntrySchema).max(256),
 })
 
 /** Docker v2 / OCI single-platform manifest — only the fields we need. */
 const SingleManifestSchema = z.object({
   config: z.object({
-    digest: z.string(),
+    digest: DigestSchema,
   }),
-  layers: z.array(z.object({digest: z.string()})).optional(),
+  layers: z
+    .array(z.object({digest: DigestSchema}))
+    .max(4096)
+    .optional(),
 })
 
 /** Blob config (image config JSON) — only the fields we need. */
 const BlobConfigSchema = z.object({
-  architecture: z.string(),
-  os: z.string(),
-  variant: z.string().optional(),
-  'os.version': z.string().optional(),
+  architecture: PlatformFieldSchema,
+  os: PlatformFieldSchema,
+  variant: PlatformFieldSchema.optional(),
+  'os.version': PlatformFieldSchema.optional(),
 })
 
 /** Manifest returned by a per-digest fetch — only the layers array. */
 const LayersManifestSchema = z.object({
-  layers: z.array(z.object({digest: z.string()})).optional(),
+  layers: z
+    .array(z.object({digest: DigestSchema}))
+    .max(4096)
+    .optional(),
 })
 
 // ─── Inferred types ────────────────────────────────────────────────────────────
@@ -199,9 +213,18 @@ export abstract class ContainerRegistry {
     if (!response.ok) {
       throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`)
     }
+    let body: string
+    try {
+      body = await readBodyWithLimit(response)
+    } catch (e) {
+      throw new Error(
+        `Failed to read response body from ${url} (status: ${response.status}): ${e instanceof Error ? e.message : String(e)}`,
+        {cause: e},
+      )
+    }
     let data: unknown
     try {
-      data = await response.json()
+      data = JSON.parse(body) as unknown
     } catch (e) {
       throw new Error(
         `Failed to parse JSON response from ${url} (status: ${response.status}, content-type: ${response.headers.get('content-type')}): ${e instanceof Error ? e.message : String(e)}`,

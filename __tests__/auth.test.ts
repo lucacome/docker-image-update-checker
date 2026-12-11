@@ -104,6 +104,12 @@ describe('getRegistryAuth', () => {
     expect(getRegistryAuth(REGISTRY)).toEqual({username: 'storeuser', password: 'storepass'})
   })
 
+  it('should prefer credential helpers over inline auths entries', () => {
+    mockConfig({auths: {[REGISTRY]: {username: 'inlineuser', password: 'oldpass'}}, credHelpers: {[REGISTRY]: 'myhelper'}})
+    spawnSyncMock.mockReturnValue(spawnOk('helperuser', 'helperpass'))
+    expect(getRegistryAuth(REGISTRY)).toEqual({username: 'helperuser', password: 'helperpass'})
+  })
+
   it('should return undefined when the credsStore helper exits with a non-zero status', () => {
     mockConfig({credsStore: 'osxkeychain'})
     // spawnSyncMock returns spawnFailed() from beforeEach

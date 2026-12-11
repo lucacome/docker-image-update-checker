@@ -147,6 +147,11 @@ describe('fetchToken', () => {
     await expect(fetchToken('https://example.com/token', {}, 'prefix')).rejects.toThrow('prefix: response did not contain a valid token')
   })
 
+  it('throws when a streamed success body exceeds the size limit', async () => {
+    jest.mocked(fetch).mockResolvedValue(new Response('x'.repeat(8 * 1024 * 1024 + 1)))
+    await expect(fetchToken('https://example.com/token', {}, 'prefix')).rejects.toThrow('exceeds')
+  })
+
   it('truncates long error body', async () => {
     const longBody = 'x'.repeat(1500)
     jest.mocked(fetch).mockResolvedValue(mockResponse({ok: false, status: 500, statusText: 'Error', body: longBody}))

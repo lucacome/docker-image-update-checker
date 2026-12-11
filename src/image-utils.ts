@@ -18,18 +18,27 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
     // Exact key first; if that misses, allow a match that differs only by version
     // when either side has no version (registries report os.version inconsistently
     // between single manifests and manifest lists), comparing case-insensitively.
-    const fallback =
-      set2.get(key) ??
-      [...set2.values()].find(
+    let matched = set2.get(key)
+    if (!matched) {
+      // No exact key: try entries differing only by a missing version on either side.
+      // Prefer a candidate whose layers cover the base layers — with several
+      // candidates (e.g. two Windows versions) taking the first alone would make
+      // the answer depend on manifest order.
+      const candidates = [...set2.values()].filter(
         (entry) =>
           entry.os.toLowerCase() === obj1.os.toLowerCase() &&
           entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
           (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
           (!obj1.version || !entry.version),
       )
+      matched =
+        obj1.layers.length === 0
+          ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
+          : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0])
+    }
     // Keep the base version on the diff entry when the matched target entry has
     // none, so version-specific platform filters still see it.
-    const obj2 = fallback && !fallback.version && obj1.version ? {...fallback, version: obj1.version} : fallback
+    const obj2 = matched && !matched.version && obj1.version ? {...matched, version: obj1.version} : matched
     if (!obj2) {
       // The platform exists in the base image but not in the target — that is a diff.
       // Surface the base platform with no digest/layers so callers can report it
@@ -95,7 +104,9 @@ function splitReferenceAndTag(trimmed: string, original: string): {reference: st
 /** Resolves the registry host and image path from a reference name part. */
 function resolveRegistryAndImage(reference: string, original: string): {registry: string; image: string} {
   const parts = reference.split('/')
-  if (parts.some((part) => part === '')) {
+  // '.'/'..' segments would be normalised away by URL path handling in the fetch
+  // URL and escape the /v2/ namespace, so reject them like empty segments.
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) {
     throw new Error(`Invalid image reference: ${original}`)
   }
   const firstPart = parts[0] ?? ''
@@ -125,6 +136,9 @@ export function parseImageInput(imageString: string): ImageInput {
   }
 
   const {reference, tag} = splitReferenceAndTag(trimmed, imageString)
+  if (tag === '.' || tag === '..') {
+    throw new Error(`Invalid image reference: ${imageString}`)
+  }
   const {registry, image} = resolveRegistryAndImage(reference, imageString)
   return {registry, image, tag}
 }

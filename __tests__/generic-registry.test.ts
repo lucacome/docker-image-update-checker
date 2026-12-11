@@ -607,6 +607,46 @@ describe('GenericRegistry — getImageInfo flows', () => {
     expect(fetch).toHaveBeenCalledTimes(3)
   })
 
+  it('should throw when a manifest body exceeds the size limit', async () => {
+    const hugeResponse = {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: {get: () => null, entries: () => [][Symbol.iterator]()},
+      json: jest.fn(),
+      text: jest.fn().mockResolvedValue(' '.repeat(8 * 1024 * 1024 + 1)),
+    } as unknown as Response
+    jest.mocked(fetch).mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE)).mockResolvedValueOnce(hugeResponse)
+
+    await expect(registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})).rejects.toThrow('Failed to read response body')
+  })
+
+  it('should throw when a manifest list has more entries than the cap allows', async () => {
+    const manyManifests = {
+      schemaVersion: 2,
+      manifests: Array.from({length: 257}, (_, i) => ({digest: `sha256:d${i}`, platform: {architecture: 'amd64', os: 'linux'}})),
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(manyManifests, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+
+    await expect(registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})).rejects.toThrow('Invalid registry response')
+  })
+
+  it('should throw when platform fields contain characters outside the allowed set', async () => {
+    const list = {
+      schemaVersion: 2,
+      manifests: [{digest: 'sha256:amd64digest', platform: {architecture: 'amd64', os: 'lin,ux'}}],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+
+    await expect(registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})).rejects.toThrow('Invalid registry response')
+  })
+
   it('should throw when a manifest list has no usable platforms', async () => {
     const list = {schemaVersion: 2, manifests: [{digest: 'sha256:nestedindex'}]}
     jest
