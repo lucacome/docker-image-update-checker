@@ -129,6 +129,11 @@ export function parseImageInput(imageString: string): ImageInput {
   return {registry, image, tag}
 }
 
+/** Windows build family of an os.version (`10.0.20348.999` → `10.0.20348`): revisions within a family share one. */
+function windowsVersionFamily(version: string): string {
+  return version.split('.').slice(0, 3).join('.')
+}
+
 function parsePlatform(platform: string): {os: string; architecture: string; variant?: string; version?: string} {
   const parts = platform.trim().toLowerCase().split('/').filter(Boolean)
   const os = parts[0] ?? ''
@@ -161,9 +166,10 @@ export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap
     // forever. Missing platforms only count when explicitly requested below.
     // Synthesised entries from findDiffImages carry an empty digest — see there.
     // Exception: when the target has this os/arch/variant at a different version
-    // (e.g. a newer Windows revision), the entry is a real diff, not an absent
-    // platform — the fallback in findDiffImages only misses in that case, or
-    // when either side has no version (handled by the fallback itself).
+    // within the same Windows build family (major.minor.build, e.g. 10.0.20348.999
+    // vs 10.0.20348), the entry is a real diff, not an absent platform. A target
+    // entry from a different family (e.g. 10.0.17763) does not count — that
+    // platform is genuinely absent, like an architecture the target never had.
     return diffImages.filter((diff) => {
       if (diff.digest !== '') {
         return true
@@ -172,7 +178,8 @@ export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap
         (entry) =>
           entry.os.toLowerCase() === diff.os.toLowerCase() &&
           entry.architecture.toLowerCase() === diff.architecture.toLowerCase() &&
-          (entry.variant ?? '').toLowerCase() === (diff.variant ?? '').toLowerCase(),
+          (entry.variant ?? '').toLowerCase() === (diff.variant ?? '').toLowerCase() &&
+          (!diff.version || !entry.version || windowsVersionFamily(entry.version) === windowsVersionFamily(diff.version)),
       )
     })
   }

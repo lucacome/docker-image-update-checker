@@ -1,4 +1,5 @@
 import * as core from '@actions/core'
+import {get as getRegistrableDomain} from 'psl'
 import {ContainerRegistry} from './registry.js'
 import {DockerAuth, getRegistryAuth} from './auth.js'
 import {buildBasicAuthHeader, fetchToken} from './token-utils.js'
@@ -36,49 +37,12 @@ export interface StaticBearerConfig {
  *   Bearer realm="https://auth.example.com/token",service="registry.example.com"
  *   Bearer realm=https://auth.example.com/token,service=registry.example.com
  */
-// Common two-label public suffixes where the registrable domain is three labels deep.
-const multiLabelSuffixes = new Set([
-  'co.uk',
-  'com.au',
-  'co.nz',
-  'co.jp',
-  'com.br',
-  'com.cn',
-  'co.kr',
-  'com.tw',
-  'co.in',
-  'com.mx',
-  'co.za',
-  'com.sg',
-  'com.hk',
-  'co.il',
-  'com.ar',
-  'com.pl',
-  'co.id',
-  'com.my',
-  'com.ph',
-  'com.vn',
-  'co.th',
-  'com.tr',
-  'com.sa',
-  'co.ae',
-  'com.co',
-  'com.pe',
-  'com.ve',
-  'co.ke',
-  'com.ng',
-  'com.pk',
-  'com.bd',
-  'com.np',
-  'com.lk',
-])
-
 /**
- * Registrable domain of a hostname (`example.com` for `auth.example.com`,
- * `example.co.uk` for `auth.example.co.uk`). IP literals return themselves so
- * they only ever compare equal to the exact same address.
- * shortcut: built-in multi-label suffix list, not the full Public Suffix List;
- * swap in a PSL parser if arbitrary suffixes need exact handling.
+ * Registrable domain of a hostname via the Public Suffix List (`example.com` for
+ * `auth.example.com`, `example.co.uk` for `auth.example.co.uk`, `docker.io` for
+ * `auth.docker.io`). IP literals return themselves so they only ever compare
+ * equal to the exact same address; hosts with no registrable domain (a bare
+ * public suffix) fall back to themselves.
  */
 function registrableDomain(hostname: string): string {
   const raw = hostname.toLowerCase()
@@ -86,9 +50,7 @@ function registrableDomain(hostname: string): string {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
     return host
   }
-  const labels = host.split('.').filter(Boolean)
-  const lastTwo = labels.slice(-2).join('.')
-  return multiLabelSuffixes.has(lastTwo) ? labels.slice(-3).join('.') : lastTwo
+  return getRegistrableDomain(host) ?? host
 }
 
 function parseBearerChallenge(header: string): {realm: string; service?: string} | null {

@@ -292,6 +292,17 @@ describe('GenericRegistry — discovery mode', () => {
       await expect(getTokenOn('127.0.0.1')).resolves.toBe('')
     })
 
+    it('should refuse a realm on a different org.uk domain', async () => {
+      const local = new GenericRegistry('registry.example.org.uk')
+      jest.spyOn(local as unknown as {getCredentials: () => undefined}, 'getCredentials').mockReturnValue(undefined)
+      jest.mocked(fetch).mockResolvedValueOnce(mockBearerChallenge('https://auth.attacker.org.uk/token', 'registry.example.org.uk'))
+
+      const token = await (local as unknown as {getToken: (r: string) => Promise<string>}).getToken('myorg/myrepo')
+
+      expect(token).toBe('')
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+
     it('should return empty string when the registry is fully open (200 response)', async () => {
       jest.mocked(fetch).mockResolvedValueOnce(mockOpenRegistry())
 
