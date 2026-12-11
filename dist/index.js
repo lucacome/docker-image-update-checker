@@ -35304,7 +35304,18 @@ function getDiffs(platforms, image1, image2) {
         // amd64+arm64 only), and counting the rest would report needs-updating
         // forever. Missing platforms only count when explicitly requested below.
         // Synthesised entries from findDiffImages carry an empty digest — see there.
-        return diffImages.filter((diff) => diff.digest !== '');
+        // Exception: when the target has this os/arch/variant at a different version
+        // (e.g. a newer Windows revision), the entry is a real diff, not an absent
+        // platform — the fallback in findDiffImages only misses in that case, or
+        // when either side has no version (handled by the fallback itself).
+        return diffImages.filter((diff) => {
+            if (diff.digest !== '') {
+                return true;
+            }
+            return [...image2.values()].some((entry) => entry.os.toLowerCase() === diff.os.toLowerCase() &&
+                entry.architecture.toLowerCase() === diff.architecture.toLowerCase() &&
+                (entry.variant ?? '').toLowerCase() === (diff.variant ?? '').toLowerCase());
+        });
     }
     const wantedPlatforms = wanted.map(parsePlatform);
     return diffImages.filter((diffImage) => {

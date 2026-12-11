@@ -435,6 +435,18 @@ describe('getDiffs', () => {
     expect(getDiffs(['linux/arm64'], image1, multi)).toHaveLength(1)
   })
 
+  it('should keep a windows version mismatch as a diff under "all"', () => {
+    const base: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'b1', layers: ['l1']}],
+    ])
+    const img: ImageMap = new Map([
+      ['windows|amd64||10.0.20348.999', {os: 'windows', architecture: 'amd64', version: '10.0.20348.999', digest: 't1', layers: ['old']}],
+    ])
+    const diffs = getDiffs(['all'], base, img)
+    expect(diffs).toHaveLength(1)
+    expect(diffs[0]?.version).toBe('10.0.20348')
+  })
+
   it('should not match linux/arm against a linux/arm/v7 diff', () => {
     const base: ImageMap = new Map([['linux|arm|v7|', {os: 'linux', architecture: 'arm', variant: 'v7', digest: 'd1', layers: ['l1']}]])
     const img: ImageMap = new Map([['linux|arm|v7|', {os: 'linux', architecture: 'arm', variant: 'v7', digest: 'd2', layers: ['old']}]])
