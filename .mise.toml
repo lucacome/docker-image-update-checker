@@ -10,7 +10,7 @@ hk = "2.9.0"
 jactionlint = "2.7.1"
 markdownlint-cli2 = "0.24.2"
 pkl = "0.33.1"
-prettier = "3.9.10"
+prettier = "3.10.2"
 typos = "1.53.0"
 
 [tasks.install]
