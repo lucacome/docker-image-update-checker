@@ -79,6 +79,38 @@ describe('findDiffImages', () => {
     ])
   })
 
+  it('should not depend on candidate order when several versioned entries could match a versionless base', () => {
+    const base: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd1', layers: ['l1']}]])
+    const covering: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd2', layers: ['l1', 'l2']}
+    const outdated: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd3', layers: ['old']}
+    const coveringFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.17763', covering],
+      ['windows|amd64||10.0.20348', outdated],
+    ])
+    const outdatedFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', outdated],
+      ['windows|amd64||10.0.17763', covering],
+    ])
+    expect(findDiffImages(base, coveringFirst)).toEqual([])
+    expect(findDiffImages(base, outdatedFirst)).toEqual([])
+  })
+
+  it('should select the same fallback candidate regardless of entry order', () => {
+    const base: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd1', layers: ['l1']}]])
+    const older: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd-older', layers: ['old-a']}
+    const newer: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd-newer', layers: ['old-b']}
+    const olderFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.17763', older],
+      ['windows|amd64||10.0.20348', newer],
+    ])
+    const newerFirst: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', newer],
+      ['windows|amd64||10.0.17763', older],
+    ])
+    expect(findDiffImages(base, olderFirst)).toEqual(findDiffImages(base, newerFirst))
+    expect(findDiffImages(base, newerFirst)[0]?.digest).toBe('d-older')
+  })
+
   it('should not match platforms with different versions on both sides', () => {
     const set1: ImageMap = new Map([
       ['windows|amd64||10.0.17763', {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd1', layers: ['l1']}],
@@ -271,6 +303,14 @@ describe('parseImageInput', () => {
     expect(() => parseImageInput('nginx:')).toThrow('Invalid image reference')
     expect(() => parseImageInput('@sha256:abc')).toThrow('Invalid image reference')
     expect(() => parseImageInput('user/app@')).toThrow('Invalid image reference')
+  })
+
+  it('should throw on dot-segment references and tags', () => {
+    expect(() => parseImageInput('user/../app')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/./app')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('reg.example.com/../../admin')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/app:..')).toThrow('Invalid image reference')
+    expect(() => parseImageInput('user/app@..')).toThrow('Invalid image reference')
   })
 
   it('should parse three-component Docker Hub image as org/repo/subimage on docker.io', () => {
@@ -471,6 +511,25 @@ describe('getDiffs', () => {
     const base: ImageMap = new Map([['linux|arm||', {os: 'linux', architecture: 'arm', digest: 'd1', layers: ['l1']}]])
     const img: ImageMap = new Map([['linux|arm||', {os: 'linux', architecture: 'arm', digest: 'd2', layers: ['old']}]])
     expect(getDiffs(['linux/arm/v7'], base, img)).toEqual([])
+  })
+
+  it('should prefer the requested windows version over a covering candidate', () => {
+    const base: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd1', layers: ['l1']}]])
+    const covering: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd-cover', layers: ['l1', 'l2']}
+    const outdated: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd-outdated', layers: ['old']}
+    const target: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', outdated],
+      ['windows|amd64||10.0.17763', covering],
+    ])
+    // Explicit version: the requested (outdated) candidate wins over the covering one.
+    expect(getDiffs(['windows/amd64/10.0.20348'], base, target)).toEqual([
+      expect.objectContaining({digest: 'd-outdated', version: '10.0.20348'}),
+    ])
+    // Requesting the covering version itself: no diff.
+    expect(getDiffs(['windows/amd64/10.0.17763'], base, target)).toEqual([])
+    // No version requested: unrestricted coverage preference still applies.
+    expect(getDiffs(['windows/amd64'], base, target)).toEqual([])
+    expect(getDiffs(['all'], base, target)).toEqual([])
   })
 
   it('should match a windows version segment against the diff version', () => {

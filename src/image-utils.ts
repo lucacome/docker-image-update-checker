@@ -11,25 +11,55 @@ export type ImageInput = {
  * Compares two ImageMaps and returns the entries from `set2` where not all layers of the
  * corresponding `set1` entry are present. A non-empty result means the image needs rebuilding.
  */
-export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
+export function findDiffImages(
+  set1: ImageMap,
+  set2: ImageMap,
+  wantedPlatforms: Array<{os: string; architecture: string; version?: string}> = [],
+): ImageInfo[] {
   const diffImages: ImageInfo[] = []
 
   for (const [key, obj1] of set1) {
     // Exact key first; if that misses, allow a match that differs only by version
     // when either side has no version (registries report os.version inconsistently
     // between single manifests and manifest lists), comparing case-insensitively.
-    const fallback =
-      set2.get(key) ??
-      [...set2.values()].find(
-        (entry) =>
-          entry.os.toLowerCase() === obj1.os.toLowerCase() &&
-          entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
-          (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
-          (!obj1.version || !entry.version),
-      )
+    let matched = set2.get(key)
+    if (!matched) {
+      // No exact key: try entries differing only by a missing version on either side.
+      // Prefer a candidate whose layers cover the base layers — with several
+      // candidates (e.g. two Windows versions) taking the first alone would make
+      // the answer depend on manifest order, so sort by version then digest
+      // first: any selection below is then stable regardless of registry order.
+      const candidates = [...set2.values()]
+        .filter(
+          (entry) =>
+            entry.os.toLowerCase() === obj1.os.toLowerCase() &&
+            entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
+            (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
+            (!obj1.version || !entry.version),
+        )
+        .sort((a, b) => {
+          const byVersion = (a.version ?? '').localeCompare(b.version ?? '')
+          return byVersion !== 0 ? byVersion : a.digest.localeCompare(b.digest)
+        })
+      // An explicitly requested os.version (e.g. windows/amd64/10.0.20348) picks
+      // its candidate first, even if another candidate's layers cover the base —
+      // otherwise the later version filter in getDiffs would compare against the
+      // wrong entry and the requested platform's diff would vanish.
+      const requestedVersions = wantedPlatforms
+        .filter(
+          (wanted) => wanted.version && wanted.os === obj1.os.toLowerCase() && wanted.architecture === obj1.architecture.toLowerCase(),
+        )
+        .map((wanted) => wanted.version as string)
+      const requestedMatch = candidates.find((entry) => entry.version && requestedVersions.includes(entry.version.toLowerCase()))
+      matched =
+        requestedMatch ??
+        (obj1.layers.length === 0
+          ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
+          : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0]))
+    }
     // Keep the base version on the diff entry when the matched target entry has
     // none, so version-specific platform filters still see it.
-    const obj2 = fallback && !fallback.version && obj1.version ? {...fallback, version: obj1.version} : fallback
+    const obj2 = matched && !matched.version && obj1.version ? {...matched, version: obj1.version} : matched
     if (!obj2) {
       // The platform exists in the base image but not in the target — that is a diff.
       // Surface the base platform with no digest/layers so callers can report it
@@ -95,7 +125,9 @@ function splitReferenceAndTag(trimmed: string, original: string): {reference: st
 /** Resolves the registry host and image path from a reference name part. */
 function resolveRegistryAndImage(reference: string, original: string): {registry: string; image: string} {
   const parts = reference.split('/')
-  if (parts.some((part) => part === '')) {
+  // '.'/'..' segments would be normalised away by URL path handling in the fetch
+  // URL and escape the /v2/ namespace, so reject them like empty segments.
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) {
     throw new Error(`Invalid image reference: ${original}`)
   }
   const firstPart = parts[0] ?? ''
@@ -125,6 +157,9 @@ export function parseImageInput(imageString: string): ImageInput {
   }
 
   const {reference, tag} = splitReferenceAndTag(trimmed, imageString)
+  if (tag === '.' || tag === '..') {
+    throw new Error(`Invalid image reference: ${imageString}`)
+  }
   const {registry, image} = resolveRegistryAndImage(reference, imageString)
   return {registry, image, tag}
 }
@@ -156,10 +191,14 @@ function parsePlatform(platform: string): {os: string; architecture: string; var
  * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
  */
 export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap): ImageInfo[] {
-  const diffImages = findDiffImages(image1, image2)
-
   const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean)
-  if (wanted.length === 0 || wanted.includes('all')) {
+  const all = wanted.length === 0 || wanted.includes('all')
+  // Parse wanted platforms up front so findDiffImages can apply an explicitly
+  // requested os.version when choosing between fallback candidates.
+  const wantedPlatforms = all ? [] : wanted.map(parsePlatform)
+  const diffImages = findDiffImages(image1, image2, wantedPlatforms)
+
+  if (all) {
     // Under `all`, base platforms the target never had are not diffs: targets are
     // routinely built for a subset of the base's platforms (single-arch, or
     // amd64+arm64 only), and counting the rest would report needs-updating
@@ -184,7 +223,6 @@ export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap
     })
   }
 
-  const wantedPlatforms = wanted.map(parsePlatform)
   return diffImages.filter((diffImage) => {
     const variant = diffImage.variant?.toLowerCase() ?? (diffImage.architecture === 'arm64' ? 'v8' : undefined)
     return wantedPlatforms.some(

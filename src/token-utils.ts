@@ -1,4 +1,41 @@
 const MAX_ERROR_BODY_LENGTH = 1000
+const MAX_BODY_BYTES = 8 * 1024 * 1024
+
+/**
+ * Reads a response body as text, aborting past MAX_BODY_BYTES so one huge
+ * response from an untrusted registry cannot exhaust memory. Falls back to
+ * `text()` when the body is not a readable stream (e.g. test doubles).
+ */
+export async function readBodyWithLimit(response: Response): Promise<string> {
+  const body = response.body
+  if (!body?.getReader) {
+    const text = await response.text()
+    if (Buffer.byteLength(text) > MAX_BODY_BYTES) {
+      throw new Error(`response body exceeds ${MAX_BODY_BYTES} bytes`)
+    }
+    return text.replace(/^\uFEFF/, '')
+  }
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let done = false
+  while (!done) {
+    const result = await reader.read()
+    done = result.done
+    if (!result.done) {
+      total += result.value.byteLength
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel()
+        throw new Error(`response body exceeds ${MAX_BODY_BYTES} bytes`)
+      }
+      chunks.push(result.value)
+    }
+  }
+  // TextDecoder (unlike Buffer.toString) strips a leading BOM, matching the
+  // behaviour of Response.text()/json() that this replaces — JSON.parse would
+  // otherwise reject BOM-prefixed bodies.
+  return new TextDecoder().decode(Buffer.concat(chunks))
+}
 
 /** Truncates a string to MAX_ERROR_BODY_LENGTH characters, appending a marker if truncated. */
 function truncateBody(body: string): string {
@@ -43,7 +80,7 @@ export async function fetchToken(url: string, headers: Record<string, string>, e
   if (!response.ok) {
     let body = ''
     try {
-      body = await response.text()
+      body = await readBodyWithLimit(response)
     } catch {
       // ignore body read errors on error responses
     }
@@ -52,7 +89,7 @@ export async function fetchToken(url: string, headers: Record<string, string>, e
   }
   let body: string
   try {
-    body = await response.text()
+    body = await readBodyWithLimit(response)
   } catch (e) {
     throw new TokenFetchError(
       `${errorPrefix}: failed to read response body (status: ${response.status}): ${e instanceof Error ? e.message : String(e)}`,

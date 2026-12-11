@@ -23,9 +23,11 @@ function runCredentialHelper(helperName: string, registry: string): DockerAuth |
 
   if (child.error) {
     const code = (child.error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ETIMEDOUT') {
-      // Helper not installed (or hung): fall back to anonymous/other methods instead of failing.
-      core.warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : 'timed out'} — ignoring it`)
+    if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
+      // Helper not installed, not executable, or hung: fall back to anonymous/other methods instead of failing.
+      core.warning(
+        `Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : code === 'ETIMEDOUT' ? 'timed out' : 'not executable'} — ignoring it`,
+      )
       return undefined
     }
     throw new Error(`Credential helper ${binary} failed to execute: ${child.error.message}`)
@@ -120,11 +122,12 @@ function authFromHelpers(config: DockerConfig | undefined, registry: string): Do
 /**
  * Resolves Docker credentials for the given registry from the local Docker config file.
  *
- * Resolution order:
- *   1. Direct `username` + `password` fields in `auths[registry]`
- *   2. Base64-encoded `auth` field in `auths[registry]`
- *   3. Per-registry credential helper from `credHelpers[registry]`
- *   4. Global credential store from `credsStore`
+ * Resolution order (credential helpers first, matching Docker: when a helper is
+ * configured for a registry, inline `auths` entries for it are ignored):
+ *   1. Per-registry credential helper from `credHelpers[registry]`
+ *   2. Global credential store from `credsStore`
+ *   3. Direct `username` + `password` fields in `auths[registry]`
+ *   4. Base64-encoded `auth` field in `auths[registry]`
  *
  * Returns undefined if no credentials are found by any method.
  */
@@ -141,6 +144,21 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
     core.warning('No Docker config found')
   }
 
+  const helperAuth = authFromHelpers(config, registry)
+  if (helperAuth) {
+    return helperAuth
+  }
+
+  // Docker ignores inline `auths` when a helper/store is configured for the
+  // registry, even if the helper yields no credentials — falling back would
+  // send stale inline credentials the operator has superseded.
+  const credHelper = config?.credHelpers?.[registry]
+  const helperConfigured =
+    (typeof credHelper === 'string' && credHelper !== '') || (typeof config?.credsStore === 'string' && config.credsStore !== '')
+  if (helperConfigured) {
+    return undefined
+  }
+
   const registryAuth = config?.auths?.[registry]
   const entryAuth = authFromConfigEntry(registryAuth, registry)
   if (entryAuth) {
@@ -148,11 +166,6 @@ export function getRegistryAuth(registry: string): DockerAuth | undefined {
   }
   if (!registryAuth) {
     core.debug(`No auth entry found for ${registry} in Docker config`)
-  }
-
-  const helperAuth = authFromHelpers(config, registry)
-  if (helperAuth) {
-    return helperAuth
   }
 
   core.debug(`No credentials resolved for ${registry} — tried all available methods`)
