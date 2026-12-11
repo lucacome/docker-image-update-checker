@@ -15,6 +15,13 @@ export interface Image {
 // newlines, or slashes to corrupt those formats). Array caps bound the per-entry
 // fetch loop in imageInfoFromManifestList against hostile or broken responses.
 const PlatformFieldSchema = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)
+// Optional platform metadata: some registries emit present-but-empty variant/
+// os.version, which downstream code already treats as absent (e.g. the arm64
+// -> v8 variant fallback), so allow "" here. os.version is implementation-
+// defined, so allow any characters except the output delimiters (comma,
+// slash, whitespace, control characters).
+const OptionalVariantSchema = z.string().regex(/^[A-Za-z0-9._-]{0,64}$/)
+const OsVersionSchema = z.string().regex(/^[^\s,/\p{Cc}]{0,64}$/u)
 // OCI digest grammar (image-spec descriptor.md): algorithm is `[a-z0-9]+`
 // groups joined by [+._-], the encoded part is [a-zA-Z0-9=_-]+ — e.g.
 // `sha256+b64u:...==`. Length-capped on the encoded part.
@@ -30,8 +37,8 @@ const ManifestEntrySchema = z.object({
     .object({
       architecture: PlatformFieldSchema,
       os: PlatformFieldSchema,
-      variant: PlatformFieldSchema.optional(),
-      'os.version': PlatformFieldSchema.optional(),
+      variant: OptionalVariantSchema.optional(),
+      'os.version': OsVersionSchema.optional(),
     })
     .optional(),
 })
@@ -56,8 +63,8 @@ const SingleManifestSchema = z.object({
 const BlobConfigSchema = z.object({
   architecture: PlatformFieldSchema,
   os: PlatformFieldSchema,
-  variant: PlatformFieldSchema.optional(),
-  'os.version': PlatformFieldSchema.optional(),
+  variant: OptionalVariantSchema.optional(),
+  'os.version': OsVersionSchema.optional(),
 })
 
 /** Manifest returned by a per-digest fetch — only the layers array. */

@@ -34603,6 +34603,13 @@ async function fetchToken(url, headers, errorPrefix) {
 // newlines, or slashes to corrupt those formats). Array caps bound the per-entry
 // fetch loop in imageInfoFromManifestList against hostile or broken responses.
 const PlatformFieldSchema = string().regex(/^[A-Za-z0-9._-]{1,64}$/);
+// Optional platform metadata: some registries emit present-but-empty variant/
+// os.version, which downstream code already treats as absent (e.g. the arm64
+// -> v8 variant fallback), so allow "" here. os.version is implementation-
+// defined, so allow any characters except the output delimiters (comma,
+// slash, whitespace, control characters).
+const OptionalVariantSchema = string().regex(/^[A-Za-z0-9._-]{0,64}$/);
+const OsVersionSchema = string().regex(/^[^\s,/\p{Cc}]{0,64}$/u);
 // OCI digest grammar (image-spec descriptor.md): algorithm is `[a-z0-9]+`
 // groups joined by [+._-], the encoded part is [a-zA-Z0-9=_-]+ — e.g.
 // `sha256+b64u:...==`. Length-capped on the encoded part.
@@ -34616,8 +34623,8 @@ const ManifestEntrySchema = object({
     platform: object({
         architecture: PlatformFieldSchema,
         os: PlatformFieldSchema,
-        variant: PlatformFieldSchema.optional(),
-        'os.version': PlatformFieldSchema.optional(),
+        variant: OptionalVariantSchema.optional(),
+        'os.version': OsVersionSchema.optional(),
     })
         .optional(),
 });
@@ -34638,8 +34645,8 @@ const SingleManifestSchema = object({
 const BlobConfigSchema = object({
     architecture: PlatformFieldSchema,
     os: PlatformFieldSchema,
-    variant: PlatformFieldSchema.optional(),
-    'os.version': PlatformFieldSchema.optional(),
+    variant: OptionalVariantSchema.optional(),
+    'os.version': OsVersionSchema.optional(),
 });
 /** Manifest returned by a per-digest fetch — only the layers array. */
 const LayersManifestSchema = object({
@@ -44887,9 +44894,9 @@ function runCredentialHelper(helperName, registry) {
     const child = spawnSync(binary, ['get'], { input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000, killSignal: 'SIGKILL' });
     if (child.error) {
         const code = child.error.code;
-        if (code === 'ENOENT' || code === 'ETIMEDOUT') {
-            // Helper not installed (or hung): fall back to anonymous/other methods instead of failing.
-            warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : 'timed out'} — ignoring it`);
+        if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
+            // Helper not installed, not executable, or hung: fall back to anonymous/other methods instead of failing.
+            warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : code === 'ETIMEDOUT' ? 'timed out' : 'not executable'} — ignoring it`);
             return undefined;
         }
         throw new Error(`Credential helper ${binary} failed to execute: ${child.error.message}`);
@@ -45197,7 +45204,7 @@ class GenericRegistry extends ContainerRegistry {
  * Compares two ImageMaps and returns the entries from `set2` where not all layers of the
  * corresponding `set1` entry are present. A non-empty result means the image needs rebuilding.
  */
-function findDiffImages(set1, set2) {
+function findDiffImages(set1, set2, wantedPlatforms = []) {
     const diffImages = [];
     for (const [key, obj1] of set1) {
         // Exact key first; if that misses, allow a match that differs only by version
@@ -45219,10 +45226,19 @@ function findDiffImages(set1, set2) {
                 const byVersion = (a.version ?? '').localeCompare(b.version ?? '');
                 return byVersion !== 0 ? byVersion : a.digest.localeCompare(b.digest);
             });
+            // An explicitly requested os.version (e.g. windows/amd64/10.0.20348) picks
+            // its candidate first, even if another candidate's layers cover the base —
+            // otherwise the later version filter in getDiffs would compare against the
+            // wrong entry and the requested platform's diff would vanish.
+            const requestedVersions = wantedPlatforms
+                .filter((wanted) => wanted.version && wanted.os === obj1.os.toLowerCase() && wanted.architecture === obj1.architecture.toLowerCase())
+                .map((wanted) => wanted.version);
+            const requestedMatch = candidates.find((entry) => entry.version && requestedVersions.includes(entry.version.toLowerCase()));
             matched =
-                obj1.layers.length === 0
-                    ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
-                    : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0]);
+                requestedMatch ??
+                    (obj1.layers.length === 0
+                        ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
+                        : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0]));
         }
         // Keep the base version on the diff entry when the matched target entry has
         // none, so version-specific platform filters still see it.
@@ -45347,9 +45363,13 @@ function parsePlatform(platform) {
  * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
  */
 function getDiffs(platforms, image1, image2) {
-    const diffImages = findDiffImages(image1, image2);
     const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean);
-    if (wanted.length === 0 || wanted.includes('all')) {
+    const all = wanted.length === 0 || wanted.includes('all');
+    // Parse wanted platforms up front so findDiffImages can apply an explicitly
+    // requested os.version when choosing between fallback candidates.
+    const wantedPlatforms = all ? [] : wanted.map(parsePlatform);
+    const diffImages = findDiffImages(image1, image2, wantedPlatforms);
+    if (all) {
         // Under `all`, base platforms the target never had are not diffs: targets are
         // routinely built for a subset of the base's platforms (single-arch, or
         // amd64+arm64 only), and counting the rest would report needs-updating
@@ -45370,7 +45390,6 @@ function getDiffs(platforms, image1, image2) {
                 (!diff.version || !entry.version || windowsVersionFamily(entry.version) === windowsVersionFamily(diff.version)));
         });
     }
-    const wantedPlatforms = wanted.map(parsePlatform);
     return diffImages.filter((diffImage) => {
         const variant = diffImage.variant?.toLowerCase() ?? (diffImage.architecture === 'arm64' ? 'v8' : undefined);
         return wantedPlatforms.some((platform) => platform.os === diffImage.os.toLowerCase() &&

@@ -150,6 +150,20 @@ describe('getRegistryAuth', () => {
     expect(getRegistryAuth(REGISTRY)).toBeUndefined()
   })
 
+  it('should return undefined when the helper binary is not executable (EACCES)', () => {
+    mockConfig({credsStore: 'badhelper'})
+    spawnSyncMock.mockReturnValue({
+      pid: 0,
+      output: [],
+      stdout: '',
+      stderr: '',
+      status: null,
+      signal: null,
+      error: Object.assign(new Error('EACCES: permission denied'), {code: 'EACCES'}),
+    })
+    expect(getRegistryAuth(REGISTRY)).toBeUndefined()
+  })
+
   it('should return undefined when the helper times out', () => {
     mockConfig({credsStore: 'badhelper'})
     spawnSyncMock.mockReturnValue({

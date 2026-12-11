@@ -673,6 +673,37 @@ describe('GenericRegistry — getImageInfo flows', () => {
     expect(imageMap.size).toBe(1)
   })
 
+  it('should accept empty optional variant and os.version in a manifest list and apply the arm64 fallback', async () => {
+    const list = {
+      schemaVersion: 2,
+      manifests: [{digest: 'sha256:arm64digest', platform: {architecture: 'arm64', os: 'linux', variant: '', 'os.version': ''}}],
+    }
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(mockResponse(list, {'content-type': 'application/vnd.docker.distribution.manifest.list.v2+json'}))
+      .mockResolvedValueOnce(mockResponse(ARM64_LAYERS))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})
+    expect(imageMap.get('linux|arm64|v8|')?.variant).toBe('v8')
+  })
+
+  it('should accept empty optional variant and os.version in a blob config', async () => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(mockResponse(TOKEN_RESPONSE))
+      .mockResolvedValueOnce(
+        mockResponse(SINGLE_MANIFEST, {
+          'content-type': 'application/vnd.docker.distribution.manifest.v2+json',
+          'docker-content-digest': 'sha256:overalldigest',
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse({architecture: 'arm64', os: 'linux', variant: '', 'os.version': ''}))
+
+    const imageMap = await registry.getImageInfo({repository: 'myorg/myimage', tag: '1.0.0'})
+    expect(imageMap.get('linux|arm64|v8|')?.variant).toBe('v8')
+  })
+
   it('should throw when a manifest list has no usable platforms', async () => {
     const list = {schemaVersion: 2, manifests: [{digest: 'sha256:nestedindex'}]}
     jest

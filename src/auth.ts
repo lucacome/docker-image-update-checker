@@ -23,9 +23,11 @@ function runCredentialHelper(helperName: string, registry: string): DockerAuth |
 
   if (child.error) {
     const code = (child.error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ETIMEDOUT') {
-      // Helper not installed (or hung): fall back to anonymous/other methods instead of failing.
-      core.warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : 'timed out'} — ignoring it`)
+    if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
+      // Helper not installed, not executable, or hung: fall back to anonymous/other methods instead of failing.
+      core.warning(
+        `Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : code === 'ETIMEDOUT' ? 'timed out' : 'not executable'} — ignoring it`,
+      )
       return undefined
     }
     throw new Error(`Credential helper ${binary} failed to execute: ${child.error.message}`)

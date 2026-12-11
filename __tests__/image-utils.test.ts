@@ -513,6 +513,25 @@ describe('getDiffs', () => {
     expect(getDiffs(['linux/arm/v7'], base, img)).toEqual([])
   })
 
+  it('should prefer the requested windows version over a covering candidate', () => {
+    const base: ImageMap = new Map([['windows|amd64||', {os: 'windows', architecture: 'amd64', digest: 'd1', layers: ['l1']}]])
+    const covering: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.17763', digest: 'd-cover', layers: ['l1', 'l2']}
+    const outdated: ImageInfo = {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd-outdated', layers: ['old']}
+    const target: ImageMap = new Map([
+      ['windows|amd64||10.0.20348', outdated],
+      ['windows|amd64||10.0.17763', covering],
+    ])
+    // Explicit version: the requested (outdated) candidate wins over the covering one.
+    expect(getDiffs(['windows/amd64/10.0.20348'], base, target)).toEqual([
+      expect.objectContaining({digest: 'd-outdated', version: '10.0.20348'}),
+    ])
+    // Requesting the covering version itself: no diff.
+    expect(getDiffs(['windows/amd64/10.0.17763'], base, target)).toEqual([])
+    // No version requested: unrestricted coverage preference still applies.
+    expect(getDiffs(['windows/amd64'], base, target)).toEqual([])
+    expect(getDiffs(['all'], base, target)).toEqual([])
+  })
+
   it('should match a windows version segment against the diff version', () => {
     const base: ImageMap = new Map([
       ['windows|amd64||10.0.20348', {os: 'windows', architecture: 'amd64', version: '10.0.20348', digest: 'd1', layers: ['l1']}],

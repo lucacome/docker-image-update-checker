@@ -11,7 +11,11 @@ export type ImageInput = {
  * Compares two ImageMaps and returns the entries from `set2` where not all layers of the
  * corresponding `set1` entry are present. A non-empty result means the image needs rebuilding.
  */
-export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
+export function findDiffImages(
+  set1: ImageMap,
+  set2: ImageMap,
+  wantedPlatforms: Array<{os: string; architecture: string; version?: string}> = [],
+): ImageInfo[] {
   const diffImages: ImageInfo[] = []
 
   for (const [key, obj1] of set1) {
@@ -37,10 +41,21 @@ export function findDiffImages(set1: ImageMap, set2: ImageMap): ImageInfo[] {
           const byVersion = (a.version ?? '').localeCompare(b.version ?? '')
           return byVersion !== 0 ? byVersion : a.digest.localeCompare(b.digest)
         })
+      // An explicitly requested os.version (e.g. windows/amd64/10.0.20348) picks
+      // its candidate first, even if another candidate's layers cover the base —
+      // otherwise the later version filter in getDiffs would compare against the
+      // wrong entry and the requested platform's diff would vanish.
+      const requestedVersions = wantedPlatforms
+        .filter(
+          (wanted) => wanted.version && wanted.os === obj1.os.toLowerCase() && wanted.architecture === obj1.architecture.toLowerCase(),
+        )
+        .map((wanted) => wanted.version as string)
+      const requestedMatch = candidates.find((entry) => entry.version && requestedVersions.includes(entry.version.toLowerCase()))
       matched =
-        obj1.layers.length === 0
+        requestedMatch ??
+        (obj1.layers.length === 0
           ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
-          : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0])
+          : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0]))
     }
     // Keep the base version on the diff entry when the matched target entry has
     // none, so version-specific platform filters still see it.
@@ -176,10 +191,14 @@ function parsePlatform(platform: string): {os: string; architecture: string; var
  * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
  */
 export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap): ImageInfo[] {
-  const diffImages = findDiffImages(image1, image2)
-
   const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean)
-  if (wanted.length === 0 || wanted.includes('all')) {
+  const all = wanted.length === 0 || wanted.includes('all')
+  // Parse wanted platforms up front so findDiffImages can apply an explicitly
+  // requested os.version when choosing between fallback candidates.
+  const wantedPlatforms = all ? [] : wanted.map(parsePlatform)
+  const diffImages = findDiffImages(image1, image2, wantedPlatforms)
+
+  if (all) {
     // Under `all`, base platforms the target never had are not diffs: targets are
     // routinely built for a subset of the base's platforms (single-arch, or
     // amd64+arm64 only), and counting the rest would report needs-updating
@@ -204,7 +223,6 @@ export function getDiffs(platforms: string[], image1: ImageMap, image2: ImageMap
     })
   }
 
-  const wantedPlatforms = wanted.map(parsePlatform)
   return diffImages.filter((diffImage) => {
     const variant = diffImage.variant?.toLowerCase() ?? (diffImage.architecture === 'arm64' ? 'v8' : undefined)
     return wantedPlatforms.some(
