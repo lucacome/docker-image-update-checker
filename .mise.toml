@@ -1,6 +1,6 @@
 [tools]
 "aqua:owenlamont/ryl" = "0.30.0"
-"npm:eslint" = "10.13.0"
+"npm:eslint" = "10.16.0"
 "npm:knip" = "6.53.0"
 "npm:sort-package-json" = "4.1.0"
 "pipx:codespell" = "2.4.3"
