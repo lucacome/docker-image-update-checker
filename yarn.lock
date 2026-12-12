@@ -4851,7 +4851,7 @@ __metadata:
     globals: "npm:17.15.0"
     jest: "npm:30.5.2"
     prettier: "npm:3.10.2"
-    psl: "npm:^1.15.0"
+    psl: "npm:1.15.0"
     rollup: "npm:4.70.0"
     ts-jest: "npm:29.4.15"
     ts-jest-resolver: "npm:2.0.1"
@@ -5413,7 +5413,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"psl@npm:^1.15.0":
+"psl@npm:1.15.0":
   version: 1.15.0
   resolution: "psl@npm:1.15.0"
   dependencies:
