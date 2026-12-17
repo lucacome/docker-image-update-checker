@@ -100,6 +100,6 @@ jobs:
           path: dist
 
       - name: Commit changes
-        uses: stefanzweifel/git-auto-commit-action@v7.2.1
+        uses: stefanzweifel/git-auto-commit-action@v7.3.1
         with:
           commit_message: Update dist/ after build
