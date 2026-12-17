@@ -62,7 +62,7 @@
     "typescript": "6.0.3"
   },
   "optionalDependencies": {
-    "@rollup/rollup-linux-x64-gnu": "4.71.0"
+    "@rollup/rollup-linux-x64-gnu": "5.0.1"
   },
   "packageManager": "yarn@4.19.0",
   "engines": {
