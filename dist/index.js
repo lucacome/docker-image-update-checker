@@ -34487,42 +34487,172 @@ function superRefine(fn, params) {
     return _superRefine(fn, params);
 }
 
+const MAX_ERROR_BODY_LENGTH = 1000;
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+/**
+ * Reads a response body as text, aborting past MAX_BODY_BYTES so one huge
+ * response from an untrusted registry cannot exhaust memory. Falls back to
+ * `text()` when the body is not a readable stream (e.g. test doubles).
+ */
+async function readBodyWithLimit(response) {
+    const body = response.body;
+    if (!body?.getReader) {
+        const text = await response.text();
+        if (Buffer.byteLength(text) > MAX_BODY_BYTES) {
+            throw new Error(`response body exceeds ${MAX_BODY_BYTES} bytes`);
+        }
+        return text.replace(/^\uFEFF/, '');
+    }
+    const reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    while (!done) {
+        const result = await reader.read();
+        done = result.done;
+        if (!result.done) {
+            total += result.value.byteLength;
+            if (total > MAX_BODY_BYTES) {
+                await reader.cancel();
+                throw new Error(`response body exceeds ${MAX_BODY_BYTES} bytes`);
+            }
+            chunks.push(result.value);
+        }
+    }
+    // TextDecoder (unlike Buffer.toString) strips a leading BOM, matching the
+    // behaviour of Response.text()/json() that this replaces — JSON.parse would
+    // otherwise reject BOM-prefixed bodies.
+    return new TextDecoder().decode(Buffer.concat(chunks));
+}
+/** Truncates a string to MAX_ERROR_BODY_LENGTH characters, appending a marker if truncated. */
+function truncateBody(body) {
+    if (body.length > MAX_ERROR_BODY_LENGTH) {
+        return body.slice(0, MAX_ERROR_BODY_LENGTH) + '... [truncated]';
+    }
+    return body;
+}
+/** Error thrown when fetching a bearer token fails; carries the HTTP status when there is one. */
+class TokenFetchError extends Error {
+    status;
+    constructor(message, status, options) {
+        super(message, options);
+        this.status = status;
+        this.name = 'TokenFetchError';
+    }
+}
+/** Builds an HTTP Basic Authorization header value from a username and password. */
+function buildBasicAuthHeader(username, password) {
+    return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+}
+/**
+ * Fetches a bearer token from a registry auth endpoint.
+ * Accepts a JSON response containing either a `token` field or an `access_token` field
+ * (OAuth2 compatibility alias per the distribution spec). A non-empty `token` value takes
+ * precedence; an empty-string `token` is treated as absent and falls back to `access_token`.
+ * Optional chaining guards against `JSON.parse` returning `null` or a non-object value.
+ * @throws {Error} on network failure, non-2xx status, invalid JSON, or a missing/empty token field
+ */
+async function fetchToken(url, headers, errorPrefix) {
+    let response;
+    try {
+        response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+    }
+    catch (e) {
+        throw new TokenFetchError(`${errorPrefix}: network error - ${e instanceof Error ? e.message : String(e)}`, undefined, { cause: e });
+    }
+    if (!response.ok) {
+        let body = '';
+        try {
+            body = await readBodyWithLimit(response);
+        }
+        catch {
+            // ignore body read errors on error responses
+        }
+        const details = body ? ` - ${truncateBody(body)}` : '';
+        throw new TokenFetchError(`${errorPrefix}: ${response.status} ${response.statusText}${details}`, response.status);
+    }
+    let body;
+    try {
+        body = await readBodyWithLimit(response);
+    }
+    catch (e) {
+        throw new TokenFetchError(`${errorPrefix}: failed to read response body (status: ${response.status}): ${e instanceof Error ? e.message : String(e)}`, response.status, { cause: e });
+    }
+    let data;
+    try {
+        data = JSON.parse(body);
+    }
+    catch (e) {
+        const details = body ? ` - ${truncateBody(body)}` : '';
+        throw new TokenFetchError(`${errorPrefix}: failed to parse JSON response (status: ${response.status}, content-type: ${response.headers.get('content-type')}${details}): ${e instanceof Error ? e.message : String(e)}`, response.status, { cause: e });
+    }
+    // Per the distribution spec, registries may return either `token` or `access_token`
+    // (OAuth2 compatibility alias). Prefer `token` only when it is a non-empty string;
+    // an empty-string `token` field is treated as absent and falls back to `access_token`.
+    // Optional chaining guards against JSON.parse returning null or a non-object value.
+    const token = typeof data?.token === 'string' && data.token.length > 0 ? data.token : data?.access_token;
+    if (!token || typeof token !== 'string' || token.length === 0) {
+        throw new TokenFetchError(`${errorPrefix}: response did not contain a valid token`, response.status);
+    }
+    return token;
+}
+
 // ─── OCI / Docker registry response schemas ───────────────────────────────────
+// Registry-controlled strings are logged and emitted in the diff-images/diff-json
+// outputs, so restrict them to plain token characters (no commas, whitespace,
+// newlines, or slashes to corrupt those formats). Array caps bound the per-entry
+// fetch loop in imageInfoFromManifestList against hostile or broken responses.
+const PlatformFieldSchema = string().regex(/^[A-Za-z0-9._-]{1,64}$/);
+// Optional platform metadata: some registries emit present-but-empty variant/
+// os.version, which downstream code already treats as absent (e.g. the arm64
+// -> v8 variant fallback), so allow "" here. os.version is implementation-
+// defined, so allow any characters except the output delimiters (comma,
+// slash, whitespace, control characters).
+const OptionalVariantSchema = string().regex(/^[A-Za-z0-9._-]{0,64}$/);
+const OsVersionSchema = string().regex(/^[^\s,/\p{Cc}]{0,64}$/u);
+// OCI digest grammar (image-spec descriptor.md): algorithm is `[a-z0-9]+`
+// groups joined by [+._-], the encoded part is [a-zA-Z0-9=_-]+ — e.g.
+// `sha256+b64u:...==`. Length-capped on the encoded part.
+const DigestSchema = string().regex(/^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]{1,128}$/);
 /**
  * A single entry inside a manifest list / OCI image index.
  * `platform` is optional per the OCI image-index spec (nested indexes, referrer manifests, etc.)
  */
 const ManifestEntrySchema = object({
-    digest: string(),
+    digest: DigestSchema,
     platform: object({
-        architecture: string(),
-        os: string(),
-        variant: string().optional(),
-        'os.version': string().optional(),
+        architecture: PlatformFieldSchema,
+        os: PlatformFieldSchema,
+        variant: OptionalVariantSchema.optional(),
+        'os.version': OsVersionSchema.optional(),
     })
         .optional(),
 });
 /** Docker manifest list (schema v2) or OCI image index. */
 const ManifestListSchema = object({
-    manifests: array(ManifestEntrySchema),
+    manifests: array(ManifestEntrySchema).max(256),
 });
 /** Docker v2 / OCI single-platform manifest — only the fields we need. */
 const SingleManifestSchema = object({
     config: object({
-        digest: string(),
+        digest: DigestSchema,
     }),
-    layers: array(object({ digest: string() })).optional(),
+    layers: array(object({ digest: DigestSchema }))
+        .max(4096)
+        .optional(),
 });
 /** Blob config (image config JSON) — only the fields we need. */
 const BlobConfigSchema = object({
-    architecture: string(),
-    os: string(),
-    variant: string().optional(),
-    'os.version': string().optional(),
+    architecture: PlatformFieldSchema,
+    os: PlatformFieldSchema,
+    variant: OptionalVariantSchema.optional(),
+    'os.version': OsVersionSchema.optional(),
 });
 /** Manifest returned by a per-digest fetch — only the layers array. */
 const LayersManifestSchema = object({
-    layers: array(object({ digest: string() })).optional(),
+    layers: array(object({ digest: DigestSchema }))
+        .max(4096)
+        .optional(),
 });
 /** Generates a stable map key for an {@link ImageInfo} from its os, architecture, variant, and version. */
 function generateKey(obj) {
@@ -34622,9 +34752,16 @@ class ContainerRegistry {
         if (!response.ok) {
             throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
         }
+        let body;
+        try {
+            body = await readBodyWithLimit(response);
+        }
+        catch (e) {
+            throw new Error(`Failed to read response body from ${url} (status: ${response.status}): ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+        }
         let data;
         try {
-            data = await response.json();
+            data = JSON.parse(body);
         }
         catch (e) {
             throw new Error(`Failed to parse JSON response from ${url} (status: ${response.status}, content-type: ${response.headers.get('content-type')}): ${e instanceof Error ? e.message : String(e)}`, { cause: e });
@@ -44757,9 +44894,9 @@ function runCredentialHelper(helperName, registry) {
     const child = spawnSync(binary, ['get'], { input: `${registry}\n`, encoding: 'utf-8', timeout: 10_000, killSignal: 'SIGKILL' });
     if (child.error) {
         const code = child.error.code;
-        if (code === 'ENOENT' || code === 'ETIMEDOUT') {
-            // Helper not installed (or hung): fall back to anonymous/other methods instead of failing.
-            warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : 'timed out'} — ignoring it`);
+        if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
+            // Helper not installed, not executable, or hung: fall back to anonymous/other methods instead of failing.
+            warning(`Credential helper "${binary}" ${code === 'ENOENT' ? 'not found' : code === 'ETIMEDOUT' ? 'timed out' : 'not executable'} — ignoring it`);
             return undefined;
         }
         throw new Error(`Credential helper ${binary} failed to execute: ${child.error.message}`);
@@ -44838,11 +44975,12 @@ function authFromHelpers(config, registry) {
 /**
  * Resolves Docker credentials for the given registry from the local Docker config file.
  *
- * Resolution order:
- *   1. Direct `username` + `password` fields in `auths[registry]`
- *   2. Base64-encoded `auth` field in `auths[registry]`
- *   3. Per-registry credential helper from `credHelpers[registry]`
- *   4. Global credential store from `credsStore`
+ * Resolution order (credential helpers first, matching Docker: when a helper is
+ * configured for a registry, inline `auths` entries for it are ignored):
+ *   1. Per-registry credential helper from `credHelpers[registry]`
+ *   2. Global credential store from `credsStore`
+ *   3. Direct `username` + `password` fields in `auths[registry]`
+ *   4. Base64-encoded `auth` field in `auths[registry]`
  *
  * Returns undefined if no credentials are found by any method.
  */
@@ -44859,6 +44997,18 @@ function getRegistryAuth(registry) {
     if (!config) {
         warning('No Docker config found');
     }
+    const helperAuth = authFromHelpers(config, registry);
+    if (helperAuth) {
+        return helperAuth;
+    }
+    // Docker ignores inline `auths` when a helper/store is configured for the
+    // registry, even if the helper yields no credentials — falling back would
+    // send stale inline credentials the operator has superseded.
+    const credHelper = config?.credHelpers?.[registry];
+    const helperConfigured = (typeof credHelper === 'string' && credHelper !== '') || (typeof config?.credsStore === 'string' && config.credsStore !== '');
+    if (helperConfigured) {
+        return undefined;
+    }
     const registryAuth = config?.auths?.[registry];
     const entryAuth = authFromConfigEntry(registryAuth, registry);
     if (entryAuth) {
@@ -44867,86 +45017,8 @@ function getRegistryAuth(registry) {
     if (!registryAuth) {
         debug(`No auth entry found for ${registry} in Docker config`);
     }
-    const helperAuth = authFromHelpers(config, registry);
-    if (helperAuth) {
-        return helperAuth;
-    }
     debug(`No credentials resolved for ${registry} — tried all available methods`);
     return undefined;
-}
-
-const MAX_ERROR_BODY_LENGTH = 1000;
-/** Truncates a string to MAX_ERROR_BODY_LENGTH characters, appending a marker if truncated. */
-function truncateBody(body) {
-    if (body.length > MAX_ERROR_BODY_LENGTH) {
-        return body.slice(0, MAX_ERROR_BODY_LENGTH) + '... [truncated]';
-    }
-    return body;
-}
-/** Error thrown when fetching a bearer token fails; carries the HTTP status when there is one. */
-class TokenFetchError extends Error {
-    status;
-    constructor(message, status, options) {
-        super(message, options);
-        this.status = status;
-        this.name = 'TokenFetchError';
-    }
-}
-/** Builds an HTTP Basic Authorization header value from a username and password. */
-function buildBasicAuthHeader(username, password) {
-    return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
-}
-/**
- * Fetches a bearer token from a registry auth endpoint.
- * Accepts a JSON response containing either a `token` field or an `access_token` field
- * (OAuth2 compatibility alias per the distribution spec). A non-empty `token` value takes
- * precedence; an empty-string `token` is treated as absent and falls back to `access_token`.
- * Optional chaining guards against `JSON.parse` returning `null` or a non-object value.
- * @throws {Error} on network failure, non-2xx status, invalid JSON, or a missing/empty token field
- */
-async function fetchToken(url, headers, errorPrefix) {
-    let response;
-    try {
-        response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
-    }
-    catch (e) {
-        throw new TokenFetchError(`${errorPrefix}: network error - ${e instanceof Error ? e.message : String(e)}`, undefined, { cause: e });
-    }
-    if (!response.ok) {
-        let body = '';
-        try {
-            body = await response.text();
-        }
-        catch {
-            // ignore body read errors on error responses
-        }
-        const details = body ? ` - ${truncateBody(body)}` : '';
-        throw new TokenFetchError(`${errorPrefix}: ${response.status} ${response.statusText}${details}`, response.status);
-    }
-    let body;
-    try {
-        body = await response.text();
-    }
-    catch (e) {
-        throw new TokenFetchError(`${errorPrefix}: failed to read response body (status: ${response.status}): ${e instanceof Error ? e.message : String(e)}`, response.status, { cause: e });
-    }
-    let data;
-    try {
-        data = JSON.parse(body);
-    }
-    catch (e) {
-        const details = body ? ` - ${truncateBody(body)}` : '';
-        throw new TokenFetchError(`${errorPrefix}: failed to parse JSON response (status: ${response.status}, content-type: ${response.headers.get('content-type')}${details}): ${e instanceof Error ? e.message : String(e)}`, response.status, { cause: e });
-    }
-    // Per the distribution spec, registries may return either `token` or `access_token`
-    // (OAuth2 compatibility alias). Prefer `token` only when it is a non-empty string;
-    // an empty-string `token` field is treated as absent and falls back to `access_token`.
-    // Optional chaining guards against JSON.parse returning null or a non-object value.
-    const token = typeof data?.token === 'string' && data.token.length > 0 ? data.token : data?.access_token;
-    if (!token || typeof token !== 'string' || token.length === 0) {
-        throw new TokenFetchError(`${errorPrefix}: response did not contain a valid token`, response.status);
-    }
-    return token;
 }
 
 /**
@@ -45132,20 +45204,45 @@ class GenericRegistry extends ContainerRegistry {
  * Compares two ImageMaps and returns the entries from `set2` where not all layers of the
  * corresponding `set1` entry are present. A non-empty result means the image needs rebuilding.
  */
-function findDiffImages(set1, set2) {
+function findDiffImages(set1, set2, wantedPlatforms = []) {
     const diffImages = [];
     for (const [key, obj1] of set1) {
         // Exact key first; if that misses, allow a match that differs only by version
         // when either side has no version (registries report os.version inconsistently
         // between single manifests and manifest lists), comparing case-insensitively.
-        const fallback = set2.get(key) ??
-            [...set2.values()].find((entry) => entry.os.toLowerCase() === obj1.os.toLowerCase() &&
+        let matched = set2.get(key);
+        if (!matched) {
+            // No exact key: try entries differing only by a missing version on either side.
+            // Prefer a candidate whose layers cover the base layers — with several
+            // candidates (e.g. two Windows versions) taking the first alone would make
+            // the answer depend on manifest order, so sort by version then digest
+            // first: any selection below is then stable regardless of registry order.
+            const candidates = [...set2.values()]
+                .filter((entry) => entry.os.toLowerCase() === obj1.os.toLowerCase() &&
                 entry.architecture.toLowerCase() === obj1.architecture.toLowerCase() &&
                 (entry.variant ?? '').toLowerCase() === (obj1.variant ?? '').toLowerCase() &&
-                (!obj1.version || !entry.version));
+                (!obj1.version || !entry.version))
+                .sort((a, b) => {
+                const byVersion = (a.version ?? '').localeCompare(b.version ?? '');
+                return byVersion !== 0 ? byVersion : a.digest.localeCompare(b.digest);
+            });
+            // An explicitly requested os.version (e.g. windows/amd64/10.0.20348) picks
+            // its candidate first, even if another candidate's layers cover the base —
+            // otherwise the later version filter in getDiffs would compare against the
+            // wrong entry and the requested platform's diff would vanish.
+            const requestedVersions = wantedPlatforms
+                .filter((wanted) => wanted.version && wanted.os === obj1.os.toLowerCase() && wanted.architecture === obj1.architecture.toLowerCase())
+                .map((wanted) => wanted.version);
+            const requestedMatch = candidates.find((entry) => entry.version && requestedVersions.includes(entry.version.toLowerCase()));
+            matched =
+                requestedMatch ??
+                    (obj1.layers.length === 0
+                        ? (candidates.find((entry) => entry.layers.length > 0) ?? candidates[0])
+                        : (candidates.find((entry) => obj1.layers.every((layer) => entry.layers.includes(layer))) ?? candidates[0]));
+        }
         // Keep the base version on the diff entry when the matched target entry has
         // none, so version-specific platform filters still see it.
-        const obj2 = fallback && !fallback.version && obj1.version ? { ...fallback, version: obj1.version } : fallback;
+        const obj2 = matched && !matched.version && obj1.version ? { ...matched, version: obj1.version } : matched;
         if (!obj2) {
             // The platform exists in the base image but not in the target — that is a diff.
             // Surface the base platform with no digest/layers so callers can report it
@@ -45206,7 +45303,9 @@ function splitReferenceAndTag(trimmed, original) {
 /** Resolves the registry host and image path from a reference name part. */
 function resolveRegistryAndImage(reference, original) {
     const parts = reference.split('/');
-    if (parts.some((part) => part === '')) {
+    // '.'/'..' segments would be normalised away by URL path handling in the fetch
+    // URL and escape the /v2/ namespace, so reject them like empty segments.
+    if (parts.some((part) => part === '' || part === '.' || part === '..')) {
         throw new Error(`Invalid image reference: ${original}`);
     }
     const firstPart = parts[0] ?? '';
@@ -45233,6 +45332,9 @@ function parseImageInput(imageString) {
         throw new Error('Image reference must not be empty');
     }
     const { reference, tag } = splitReferenceAndTag(trimmed, imageString);
+    if (tag === '.' || tag === '..') {
+        throw new Error(`Invalid image reference: ${imageString}`);
+    }
     const { registry, image } = resolveRegistryAndImage(reference, imageString);
     return { registry, image, tag };
 }
@@ -45261,9 +45363,13 @@ function parsePlatform(platform) {
  * `arm64` platforms without an explicit variant are normalised to `arm64/v8`.
  */
 function getDiffs(platforms, image1, image2) {
-    const diffImages = findDiffImages(image1, image2);
     const wanted = platforms.map((platform) => platform.trim().toLowerCase()).filter(Boolean);
-    if (wanted.length === 0 || wanted.includes('all')) {
+    const all = wanted.length === 0 || wanted.includes('all');
+    // Parse wanted platforms up front so findDiffImages can apply an explicitly
+    // requested os.version when choosing between fallback candidates.
+    const wantedPlatforms = all ? [] : wanted.map(parsePlatform);
+    const diffImages = findDiffImages(image1, image2, wantedPlatforms);
+    if (all) {
         // Under `all`, base platforms the target never had are not diffs: targets are
         // routinely built for a subset of the base's platforms (single-arch, or
         // amd64+arm64 only), and counting the rest would report needs-updating
@@ -45284,7 +45390,6 @@ function getDiffs(platforms, image1, image2) {
                 (!diff.version || !entry.version || windowsVersionFamily(entry.version) === windowsVersionFamily(diff.version)));
         });
     }
-    const wantedPlatforms = wanted.map(parsePlatform);
     return diffImages.filter((diffImage) => {
         const variant = diffImage.variant?.toLowerCase() ?? (diffImage.architecture === 'arm64' ? 'v8' : undefined);
         return wantedPlatforms.some((platform) => platform.os === diffImage.os.toLowerCase() &&
