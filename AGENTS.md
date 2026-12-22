@@ -16,7 +16,7 @@ These rules are **mandatory** and apply to every task in this repository.
 > `hk.pkl`, `package.json`, workflows), also run `mise run lint` — the full hk suite
 > (ryl, rumdl, arbitre, typos, etc.).
 
-### Pre-Commit Hooks (Hk)
+### Pre-Commit Hooks (`hk`)
 
 Git hooks are managed by [hk](https://hk.jdx.dev) via `hk.pkl`, which amends the shared
 config in [lucacome/common](https://github.com/lucacome/common). Run `hk install` once per
