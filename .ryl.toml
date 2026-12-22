@@ -46,6 +46,7 @@ level = "warning"
 quote-style = "double"
 
 [lint.rules.quoted-strings]
-quote-type = "double"
+quote-type = "any"
 required = "only-when-needed"
 allow-quoted-quotes = true
+allow-double-quotes-for-escaping = true

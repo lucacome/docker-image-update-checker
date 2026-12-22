@@ -4,7 +4,7 @@
 
 These rules are **mandatory** and apply to every task in this repository.
 
-### After every change
+### After Every Change
 
 1. Run `mise run fmt` — auto-fixes formatting (prettier, trailing whitespace, end-of-file). Run first so subsequent checks are clean.
 2. Run `yarn build` — the build must pass with no errors before considering the task done.
@@ -14,11 +14,12 @@ These rules are **mandatory** and apply to every task in this repository.
 
 > **Note:** `yarn lint` only covers `*.ts`. If you touched anything else (Markdown, YAML,
 > `hk.pkl`, `package.json`, workflows), also run `mise run lint` — the full hk suite
-> (markdownlint, actionlint, codespell, etc.).
+> (ryl, rumdl, arbitre, typos, etc.).
 
-### Pre-commit hooks (hk)
+### Pre-Commit Hooks (Hk)
 
-Git hooks are managed by [hk](https://hk.jdx.dev) via `hk.pkl`. Run `hk install` once per
+Git hooks are managed by [hk](https://hk.jdx.dev) via `hk.pkl`, which amends the shared
+config in [lucacome/common](https://github.com/lucacome/common). Run `hk install` once per
 clone (hk is provided by mise) to install the `pre-commit` hook, which runs
 `hk run pre-commit` on every commit. It auto-fixes what it can (`fix = true`) and fails
 the commit otherwise, so run `mise run fmt` yourself before committing to keep it green.
@@ -27,15 +28,13 @@ On each commit the hook runs, in order:
 
 1. **build** — `mise run build` when `src/`, packaging, or build config changed, so `dist/`
   never drifts from the sources.
-2. **linters** — the full hk suite (prettier, eslint, markdownlint, actionlint, codespell,
-  typos, knip, etc.); most auto-fix, the rest fail the commit.
+2. **linters** — the full hk suite (prettier, eslint, ryl, rumdl, arbitre, typos,
+  knip, etc.); most auto-fix, the rest fail the commit.
 3. **postlint** — `mise run postlint` (`git diff --exit-code`); fails if a fixer left the
   tree dirty, so `git status` must be clean apart from your intended changes.
 4. **precommit** — secret and safety scans (leak detection, private keys, large files,
   merge-conflict markers, no direct commit to branch).
-  Leak detection is betterleaks, configured by `.betterleaks.toml` and passed via
-  `BETTERLEAKS_CONFIG` in `hk.pkl` (hk passes individual files, so betterleaks'
-  own config discovery does not fire).
+  Leak detection is betterleaks, configured by `.betterleaks.toml`.
 
 Useful equivalents outside the hook: `mise run fmt` (`hk fix --all`) to auto-fix,
 `mise run lint` (`hk check --all`) for the read-only full check. To bypass the hook in an
@@ -44,7 +43,7 @@ for non-Markdown changes, the distribution build check; it does not run the hook
 `postlint`, or `precommit` steps, so prefer fixing the failure.
 `.github/workflows/check-dist.yml`) enforces the same checks, so prefer fixing the failure.
 
-### Keeping docs in sync
+### Keeping Docs in Sync
 
 - **`README.md`** — update whenever you change user-facing behaviour: inputs, outputs,
   supported registries, usage examples, or action semantics.
@@ -57,7 +56,7 @@ for non-Markdown changes, the distribution build check; it does not run the hook
 - **`AGENTS.md`** — this file is self-maintained; follow the self-maintenance rules below
   whenever your change affects anything documented here.
 
-### Maintaining AGENTS.md (self-maintenance)
+### Maintaining AGENTS.md (Self-Maintenance)
 
 AGENTS.md rots fast if it is only appended to. Apply these rules to keep it accurate:
 
@@ -116,8 +115,8 @@ yarn test --testPathPatterns=generic-registry -t "getToken"  # file + name filte
 ### Lint / Format
 
 ```bash
-mise run fmt       # hk fix --all — auto-fix formatting (prettier, trailing whitespace, end-of-file)
-mise run lint      # hk check --all — full lint suite (markdownlint, actionlint, codespell, etc.)
+mise run fmt       # hk fix --all — auto-fix formatting (ryl, rumdl, prettier, etc.)
+mise run lint      # hk check --all — full lint suite (ryl, rumdl, arbitre, typos, etc.)
 yarn lint          # prettier --check + eslint (no auto-fix)
 yarn format        # prettier --write + eslint --fix (auto-fix)
 yarn prettier      # check formatting only
@@ -148,24 +147,26 @@ yarn all             # format + test + build in sequence
 
 ---
 
-## Code Style (enforced by Prettier + ESLint)
+## Code Style (Enforced by Prettier + ESLint)
 
-### Prettier settings (`.prettierrc.json`)
+### Prettier Settings (`.prettierrc.json`)
 
-| Setting | Value |
-| --- | --- |
-| Semicolons | **none** |
-| Quotes | **single** |
-| Tab width | 2 spaces |
-| Trailing commas | **all** (including function params) |
-| Print width | 140 |
-| Arrow parens | always |
+| Setting         | Value                                       |
+| --------------- | ------------------------------------------- |
+| Semicolons      | **none**                                    |
+| Quotes          | **single**                                  |
+| Tab width       | 2 spaces                                    |
+| Trailing commas | **all** (including function params)         |
+| Print width     | 140                                         |
+| Arrow parens    | always                                      |
 | Bracket spacing | false — `{key: value}` not `{ key: value }` |
 
 ### Imports
 
 - Use `import * as core from '@actions/core'` (namespace import) for `@actions/core`
+
 - Use named imports for everything else: `import {Foo, bar} from './foo.js'`
+
 - **Always use `.js` extension** in local import paths, even when the source file is `.ts`:
 
   ```ts
@@ -213,7 +214,7 @@ Named registries are entries in the config table there — a hostname plus a `St
   - Truly unknown registries are handled automatically by the `GenericRegistry` fallback
     (auto-discovers the token endpoint from the `WWW-Authenticate` header on `/v2/`)
 
-### `GenericRegistry` — static config vs auto-discovery
+### `GenericRegistry` — Static Config Vs Auto-Discovery
 
 `GenericRegistry` has two modes:
 
@@ -254,12 +255,12 @@ Named registries are entries in the config table there — a hostname plus a `St
 
 ## Testing
 
-### Hermetic tests — `yarn test` must work offline
+### Hermetic Tests — `yarn test` Must Work Offline
 
 All tests in `__tests__/` are fully mocked and must never make real network calls.
 Real end-to-end testing runs exclusively in `.github/workflows/test-workflow.yml`.
 
-### Test layout
+### Test Layout
 
 ```bash
 __tests__/
@@ -274,13 +275,13 @@ __mocks__/
   @actions/core.ts       ← manual mock; wired via moduleNameMapper in jest.config.js
 ```
 
-### `@actions/core` mock
+### `@actions/core` Mock
 
 `@actions/core` is mapped to `__mocks__/@actions/core.ts` via `moduleNameMapper` in
 `jest.config.js`. The mock exports `jest.fn()` stubs for every `@actions/core` export.
 Import `jest` from `@jest/globals` inside the mock file (required for ESM mode).
 
-### Mocking `getCredentials()` and calling `getToken()` in registry tests
+### Mocking `getCredentials()` and Calling `getToken()` in Registry Tests
 
 `getToken()` and `getCredentials()` are both `protected` on `GenericRegistry`.
 They are plain prototype methods at runtime, so they can be accessed in tests via a type cast:
@@ -293,7 +294,7 @@ jest.spyOn(instance as unknown as {getCredentials: () => undefined}, 'getCredent
 const token = await (instance as unknown as {getToken: (r: string) => Promise<string>}).getToken('library/nginx')
 ```
 
-### Mock response factory pattern
+### Mock Response Factory Pattern
 
 Both `registry.ts` and `token-utils.ts` call different `Response` methods:
 
@@ -310,19 +311,23 @@ import {mockResponse} from './registry-test-utils.js'
 (`token-utils.test.ts` is the exception — it defines its own local `mockResponse`
 because `fetchToken` needs control over `ok`/`status`/`statusText`, not just the body.)
 
-### Test style
+### Test Style
 
 - Use `describe('ClassName/functionName', () => { ... })` for grouping
+
 - Use `it('should <expected behaviour>', ...)` with "should" phrasing for test names
+
 - Mock `global.fetch` in `beforeEach`; `clearMocks: true` (jest config) resets state automatically
+
 - Do not use `expect(value).not.toBeNull()` when a subsequent assertion already implies non-null
+
 - Import test utilities from `@jest/globals` explicitly:
 
   ```ts
   import {jest, describe, it, expect, beforeAll, beforeEach} from '@jest/globals'
   ```
 
-### Fetch call sequence for registry tests
+### Fetch Call Sequence for Registry Tests
 
 **Named (static-config) registries — manifest list path:**
 

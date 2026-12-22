@@ -38,7 +38,7 @@ jobs:
 
       - name: Run lint
         run: |
-          mise run lint --no-progress
+          mise run lint --no-progress --github-annotations
 
   lint:
     runs-on: ubuntu-26.04
@@ -77,8 +77,8 @@ jobs:
             exit 1
           fi
 
-  jactionlint:
-    name: jactionlint
+  arbitre:
+    name: arbitre
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -89,23 +89,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Lint Actions
-        uses: jdx/jactionlint@v2.7.1
+      - name: Run Arbitre
+        uses: jdx/arbitre@v3.1.0
         with:
           advanced-security: true
-
-  markdown-lint:
-    name: Markdown Lint
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: DavidAnson/markdownlint-cli2-action@v25.1.0
-        with:
-          config: .markdownlint-cli2.yaml
-          globs: "**/*.md"
-          fix: false

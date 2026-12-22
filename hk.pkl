@@ -1,91 +1,33 @@
-amends "package://github.com/jdx/hk/releases/download/v2.9.0/hk@2.9.0#/Config.pkl"
+// Shared linters and pre-commit checks live in https://github.com/lucacome/common
+// add only repo-specific steps here and don't redefine shared step names.
+amends "hk:/git/github.com/lucacome/common@~main/hk.pkl"
 
-import "package://github.com/jdx/hk/releases/download/v2.9.0/hk@2.9.0#/Builtins.pkl"
+import "hk:/Builtins.pkl"
+import "hk:/git/github.com/lucacome/common@~main/hk.pkl" as shared
 
-exclude = List("dist", "lib", "node_modules", ".agents", "*lock.json")
-
-local linters = new Mapping<String, Step> {
-  ["check-case-conflict"] = Builtins.check_case_conflict
-  ["check-symlinks"] = Builtins.check_symlinks
-  ["destroyed-symlinks"] = Builtins.destroyed_symlinks
-  ["editorconfig-checker"] = Builtins.editorconfig_checker
-  ["end-of-file-fixer"] = Builtins.newlines
-  ["eslint"] = Builtins.eslint
-  ["fix-smart-quotes"] = Builtins.fix_smart_quotes
-  ["jactionlint"] = Builtins.jactionlint
-  ["knip"] = Builtins.knip
-  ["mise"] = Builtins.mise
-  ["mixed-line-ending"] = Builtins.mixed_line_ending
-  ["pkl-lint"] = Builtins.pkl_format
-  ["ryl_format"] = Builtins.ryl_format
-  ["ryl_markdown_format"] = Builtins.ryl_markdown_format
-  ["ryl_markdown"] = Builtins.ryl_markdown
-  ["ryl"] = Builtins.ryl
-  ["sort-package-json"] = Builtins.sort_package_json
-  ["trailing-whitespace"] = Builtins.trailing_whitespace
-  ["typos"] = Builtins.typos
-  ["prettier"] = (Builtins.prettier) {
-    depends = List("eslint")
-  }
-  ["markdownlint"] {
-    glob = List("**/*.md")
-    check = "markdownlint-cli2 {{files}}"
-    fix = "markdownlint-cli2 --fix {{files}}"
-  }
-  ["codespell"] {
-    check =
-      "codespell --ignore-words-list=commitish --quiet-level=7 --skip=./dist/**,./lib/**,./node_modules/** {{files}}"
-    fix =
-      "codespell --ignore-words-list=commitish --quiet-level=7 --write-changes --skip=./dist/**,./lib/**,./node_modules/** {{files}}"
-  }
+steps {
+  // jq's sorted-key check conflicts with sort-package-json's ordering.
   ["check-json"] = (Builtins.jq) {
     exclude = List("package.json")
   }
-}
-
-local precommit = new Mapping<String, Step> {
-  ["betterleaks"] = (Builtins.betterleaks) {
-    env {
-      ["BETTERLEAKS_CONFIG"] = ".betterleaks.toml"
-    }
+  ["eslint"] = Builtins.eslint
+  ["knip"] = Builtins.knip
+  ["prettier"] = (Builtins.prettier) {
+    depends = List("eslint")
   }
-  ["check-added-large-files"] = Builtins.check_added_large_files
-  ["check-merge-conflict"] = Builtins.check_merge_conflict
-  ["detect-private-key"] = Builtins.detect_private_key
-  ["no-commit-to-branch"] = Builtins.no_commit_to_branch
+  ["sort-package-json"] = Builtins.sort_package_json
 }
 
 hooks {
   ["pre-commit"] {
-    fix = true
-    stash = "git"
-    steps {
+    // Place build before the inherited postlint step so dist/ changes are caught.
+    steps = new Mapping<String, Step | Group> {
       ["build"] {
         check = "mise run build"
         glob = List("**/*.ts", "package.json", "yarn.lock", "tsconfig.json", "rollup.config.ts")
         exclusive = true
       }
-      ["linters"] = new Group {
-        steps = linters
-      }
-      ["postlint"] {
-        check = "mise run postlint"
-        exclusive = true
-      }
-      ["precommit"] = new Group {
-        steps = precommit
-      }
-    }
-  }
-  ["check"] {
-    steps {
-      ...linters
-    }
-  }
-  ["fix"] {
-    fix = true
-    steps {
-      ...linters
+      ...shared.hooks["pre-commit"].steps
     }
   }
 }
