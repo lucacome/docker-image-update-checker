@@ -1378,6 +1378,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@rollup/rollup-linux-x64-gnu@npm:5.0.4":
+  version: 5.0.4
+  resolution: "@rollup/rollup-linux-x64-gnu@npm:5.0.4"
+  conditions: os=linux & cpu=x64 & libc=glibc
+  languageName: node
+  linkType: hard
+
 "@rollup/rollup-linux-x64-musl@npm:4.71.0":
   version: 4.71.0
   resolution: "@rollup/rollup-linux-x64-musl@npm:4.71.0"
@@ -4763,7 +4770,7 @@ __metadata:
     "@rollup/plugin-json": "npm:6.2.0"
     "@rollup/plugin-node-resolve": "npm:16.1.0"
     "@rollup/plugin-typescript": "npm:12.4.0"
-    "@rollup/rollup-linux-x64-gnu": "npm:4.71.0"
+    "@rollup/rollup-linux-x64-gnu": "npm:5.0.4"
     "@types/jest": "npm:30.0.0"
     "@types/node": "npm:24.19.4"
     "@typescript-eslint/eslint-plugin": "npm:8.75.0"
