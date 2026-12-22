@@ -94,7 +94,7 @@ jobs:
           echo "Needs updating: ${{ steps.check.outputs.needs-updating }}"
 ```
 
-### Single platform
+### Single Platform
 
 Check if the image `user/app:latest`, that has `debian` as a base image, needs to be updated and build and push the image if needed:
 
@@ -129,7 +129,7 @@ jobs:
         if: steps.check.outputs.needs-updating == 'true'
 ```
 
-### Multiple platforms
+### Multiple Platforms
 
 Check if the image `user/app:latest`, that has `debian` as a base image, needs to be updated for `linux/amd64` and `linux/arm64`:
 
@@ -189,7 +189,7 @@ jobs:
 >
 > The `platforms` input is optional and defaults to `all`.
 
-### Build image for the first time
+### Build Image for the First Time
 
 `needs-updating` is `true` whenever a build is needed — including when an `image` does not exist.
 

@@ -1,0 +1,14 @@
+# Rule configuration.
+# For rule descriptions and how to fix: https://rumdl.dev/rules/
+[global]
+# README.md has prose lines longer than the default limit.
+disable = ["MD013"]
+extend-enable = ["MD060", "MD063"]
+
+# Unordered list marker style.
+[MD004]
+style = "dash"
+
+# Always visually align table columns.
+[MD060]
+style = "aligned"

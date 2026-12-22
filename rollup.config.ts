@@ -12,7 +12,6 @@ export default defineConfig({
     esModule: true,
     file: 'dist/index.js',
     format: 'es',
-    sourcemap: true,
   },
   plugins: [typescript(), nodeResolve({preferBuiltins: true}), commonjs(), json()],
   // Silence known-harmless warnings from dependencies (zod's comment annotations,
